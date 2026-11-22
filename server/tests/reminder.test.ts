@@ -1,5 +1,11 @@
 import { describe, it, expect } from 'vitest'
-import { istToUtc, isAffirmative, isNegative } from '../src/reminders/parser'
+import {
+  istToUtc,
+  isAffirmative,
+  isNegative,
+  confirmReminder,
+  formatReminderConfirmation,
+} from '../src/reminders/parser'
 
 describe('IST to UTC conversion', () => {
   it('converts 8:00 PM IST to 14:30 UTC', () => {
@@ -41,4 +47,40 @@ describe('Affirmative detection', () => {
 describe('Negative detection', () => {
   it('detects nahi', () => expect(isNegative('nahi karo')).toBe(true))
   it('detects no', () => expect(isNegative('no')).toBe(true))
+})
+
+describe('Reminder confirmation', () => {
+  it('confirms on haan / yes', () => {
+    expect(confirmReminder('haan')).toBe('confirm')
+    expect(confirmReminder('ji haan')).toBe('confirm')
+    expect(confirmReminder('yes please')).toBe('confirm')
+  })
+  it('rejects on nahi / no', () => {
+    expect(confirmReminder('nahi')).toBe('reject')
+    expect(confirmReminder('no')).toBe('reject')
+    expect(confirmReminder('mat karo')).toBe('reject')
+  })
+  it('is unclear on anything that is not a yes or a no', () => {
+    expect(confirmReminder('mujhe pension chahiye')).toBe('unclear')
+    expect(confirmReminder('')).toBe('unclear')
+  })
+})
+
+describe('Reminder confirmation message', () => {
+  it('reads the task and time back in Hindi', () => {
+    const msg = formatReminderConfirmation('dawai', '8:00 PM', 'none', 'hi')
+    expect(msg).toContain('dawai')
+    expect(msg).toContain('8:00 PM')
+    expect(msg).toContain('Haan ya na boliye')
+  })
+  it('reads the task and time back in English', () => {
+    const msg = formatReminderConfirmation('medicine', '8:00 PM', 'none', 'en')
+    expect(msg).toContain('medicine')
+    expect(msg).toContain('8:00 PM')
+    expect(msg).toContain('yes or no')
+  })
+  it('mentions daily repetition', () => {
+    expect(formatReminderConfirmation('dawai', '8:00 PM', 'daily', 'hi')).toContain('roz')
+    expect(formatReminderConfirmation('medicine', '8:00 PM', 'daily', 'en')).toContain('every day')
+  })
 })

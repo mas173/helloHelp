@@ -6,6 +6,7 @@ import {
 } from '@google/generative-ai';
 import { config } from '../config';
 import { createCallLogger } from '../logger';
+import { detectLanguageFromTranscript } from './language';
 import { supabase } from '../db/client';
 import type { Scheme } from '../db/client';
 
@@ -70,12 +71,15 @@ const extractReminderFn = {
   },
 };
 
+/**
+ * Language of the model's reply. The shared transcript detector is
+ * used (Devanagari → hi, Hindi-family words → hinglish, else en);
+ * a reply with no detectable language defaults to Hindi, this
+ * assistant's first language.
+ */
 function detectLanguage(text: string): string {
-  const hindiChars = (text.match(/[\u0900-\u097F]/g) || []).length;
-  if (hindiChars > 3) return 'hi';
-  const hindiWords = text.match(/\b(kya|hai|hain|aur|mujhe|aap|yeh|woh|karo|batao|main|hoon)\b/gi) || [];
-  if (hindiWords.length >= 2) return 'hinglish';
-  return 'en';
+  const detected = detectLanguageFromTranscript(text);
+  return detected === 'unknown' ? 'hi' : detected;
 }
 
 async function callWithTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
@@ -167,6 +171,36 @@ export async function generateResponse(
       log.error({ msg: 'LLM retry failed', err: retryErr });
       throw retryErr;
     }
+  }
+}
+
+/**
+ * Rephrases the last answer for a caller who did not understand it:
+ * at most 2 very short sentences, everyday words only, in the
+ * caller's language, adding no new information. On any failure it
+ * returns the original answer, so the caller still hears a repeat
+ * instead of an error.
+ */
+export async function simplifyLastAnswer(
+  lastAnswer: string,
+  language: string,
+  callId?: string
+): Promise<string> {
+  const log = createCallLogger(callId ?? 'unknown', '');
+  const languageName =
+    language === 'en' ? 'English' : language === 'hinglish' ? 'Hinglish' : 'Hindi';
+  const prompt =
+    `Rephrase this answer for an elderly person who did not understand it. ` +
+    `Use at most 2 very short sentences, everyday words only, in ${languageName}. ` +
+    `Do not add any new information.\n\nAnswer: ${lastAnswer}`;
+  try {
+    const model = genAI.getGenerativeModel({ model: config.geminiModel });
+    const result = await callWithTimeout(model.generateContent(prompt), 15_000);
+    const text = result.response.text().trim();
+    return text || lastAnswer;
+  } catch (err) {
+    log.warn({ msg: 'Simplify failed, repeating original answer', err });
+    return lastAnswer;
   }
 }
 

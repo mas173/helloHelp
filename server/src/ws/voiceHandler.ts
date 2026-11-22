@@ -3,9 +3,31 @@ import { IncomingMessage } from 'http';
 import { sessionManager } from './sessionManager';
 import { transcribeAudio } from '../pipeline/stt';
 import { synthesize, synthesizeStream } from '../pipeline/tts';
+import {
+  detectLanguageFromTranscript,
+  interpretLanguageAnswer,
+  isLanguageUncertain,
+  resolveCallLanguage,
+  resolveTtsLanguageCode,
+  type DetectedLanguage,
+  type SessionLanguage,
+} from '../pipeline/language';
 import { checkSafety } from '../pipeline/safety';
-import { istToUtc } from '../reminders/parser';
-import { generateResponse, searchSchemes } from '../pipeline/llm';
+import {
+  ESCALATION_DECLINED_MESSAGE,
+  NO_CONTACT_MESSAGE,
+  getClarificationPrompt,
+  interpretEscalationAnswer,
+  shouldEscalate,
+} from './clarification';
+import { confirmReminder, formatReminderConfirmation, istToUtc } from '../reminders/parser';
+import { generateResponse, searchSchemes, simplifyLastAnswer, type ReminderExtraction } from '../pipeline/llm';
+import {
+  getLastModelAnswer,
+  isEndRequest,
+  isRepeatRequest,
+  isSimplifyRequest,
+} from './intents';
 import { createCallLogger } from '../logger';
 import { supabase } from '../db/client';
 
@@ -17,13 +39,15 @@ const ABSOLUTE_SILENCE_MS = 8000;
 
 const GREETING = 'Namaste! Main HelloHelp hoon, ek AI sahayak. Aap kya poochna chahte hain?';
 const SILENCE_PROMPT = 'Kya aap wahan hain? Aap boliye.';
-const LOW_CONF_PROMPT = 'Maaf kijiye, mujhe theek se sunai nahi diya. Dobara boliye?';
-const LOW_CONF_PROMPT_2 = 'Thoda dheere aur phone paas rakhkar boliye.';
 const GOODBYE = 'Dhanyavaad, apna khayal rakhiye.';
 const ERROR_MSG = 'Maaf kijiye, abhi dikkat hai. Thodi der baad call kijiye.';
-
-const END_KEYWORDS = ['bas', 'band karo', 'bye', 'goodbye', 'alvida'];
-const REPEAT_KEYWORDS = ['repeat', 'dobara batao', 'dobara', 'phir se'];
+const LANGUAGE_ASK_PROMPT = 'Aap Hindi mein baat karna pasand karenge ya English mein?';
+const LANGUAGE_ACK_HI = 'Theek hai, main Hindi mein baat karunga.';
+const LANGUAGE_ACK_EN = 'Okay, I will speak in English.';
+const REMINDER_SAVED_HI = 'Theek hai, reminder set kar diya hai.';
+const REMINDER_SAVED_EN = 'Okay, your reminder is set.';
+const REMINDER_CANCELLED_HI = 'Theek hai, reminder set nahi kiya.';
+const REMINDER_CANCELLED_EN = "Okay, I won't set the reminder.";
 
 // IST offset
 const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
@@ -46,11 +70,6 @@ function getIstTimeString(): string {
 
 function splitIntoSentences(text: string): string[] {
   return text.split(/(?<=[।.!?])\s+/).filter(s => s.trim().length > 0);
-}
-
-function containsAnyWord(text: string, words: string[]): boolean {
-  const lower = text.toLowerCase();
-  return words.some(w => lower.includes(w));
 }
 
 // ─── Main handler ─────────────────────────────────────────────────────────────
@@ -122,7 +141,8 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
     try {
       await synthesizeStream(
         sentences,
-        s.language === 'hi' ? 'hi-IN' : s.language === 'en' ? 'en-IN' : 'hi-IN',
+        // Hindi and Hinglish both use the hi-IN voice; English uses en-IN.
+        resolveTtsLanguageCode(s.language),
         (pcm: Buffer) => {
           if (bargeIn) return; // abort on barge-in
           sendPcm(pcm);
@@ -173,6 +193,45 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
     }
   }
 
+  async function saveReminderToDb(
+    reminder: ReminderExtraction,
+    phoneMasked: string,
+    phoneRaw: string
+  ): Promise<boolean> {
+    const { task, timeIst, repeat } = reminder;
+
+    // Convert the extracted IST time to a UTC ISO string before
+    // storing. A raw IST string here would fire the reminder 5h30m
+    // early (fixed in Phase 0).
+    let remindAtUtc: string | null = null;
+    try {
+      if (!task || !timeIst) {
+        throw new Error('Reminder extraction missing task or time');
+      }
+      remindAtUtc = istToUtc(timeIst).toISOString();
+    } catch (convErr) {
+      log.error({ msg: 'Invalid reminder time, not saving reminder', task, timeIst, err: convErr });
+      return false;
+    }
+
+    try {
+      await supabase.from('reminders').insert({
+        phone_masked: phoneMasked,
+        phone_raw: phoneRaw,
+        task,
+        remind_at_utc: remindAtUtc,
+        repeat,
+        status: 'pending',
+        attempts: 0,
+      });
+      log.info({ msg: 'Reminder saved', task, remindAtUtc, repeat });
+      return true;
+    } catch (dbErr) {
+      log.error({ msg: 'Failed to save reminder', err: dbErr });
+      return false;
+    }
+  }
+
   async function processUtterance(utterancePcm: Buffer): Promise<void> {
     if (processingUtterance) return;
     processingUtterance = true;
@@ -194,10 +253,15 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
         return;
       }
 
-      // 2. Transcribe
+      // 2. Transcribe — pass the caller's known language as a hint so
+      // STT does not have to re-detect it every turn.
       let sttResult;
       try {
-        sttResult = await transcribeAudio(utterancePcm, callId);
+        sttResult = await transcribeAudio(
+          utterancePcm,
+          callId,
+          s.language as SessionLanguage
+        );
       } catch {
         await speak(ERROR_MSG);
         sessionManager.updateSession(callId, { state: 'listening' });
@@ -226,13 +290,19 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
         }
       }
 
-      // 4. Low confidence check
+      // 4. Low confidence check — up to 3 attempts, escalating help.
+      // Attempt 3 offers human help instead of another repeat prompt.
       if (sttResult.lowConfidence || !transcript) {
         const currentSession = sessionManager.getSession(callId)!;
         const retries = currentSession.retryCount + 1;
         sessionManager.updateSession(callId, { retryCount: retries });
-        const prompt = retries >= 2 ? LOW_CONF_PROMPT_2 : LOW_CONF_PROMPT;
-        await speak(prompt);
+        if (shouldEscalate(retries)) {
+          log.warn({ msg: 'Clarification escalated to human-help offer', retries });
+          sessionManager.updateSession(callId, { escalationOffered: true });
+          await speak(getClarificationPrompt(retries) ?? '');
+        } else {
+          await speak(getClarificationPrompt(retries) ?? '');
+        }
         sessionManager.updateSession(callId, { state: 'listening' });
         processingUtterance = false;
         return;
@@ -241,22 +311,189 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
       // 5. Reset retry count on good transcript
       sessionManager.updateSession(callId, { retryCount: 0 });
 
+      // 5b. Language memory — STT is the primary source, every good turn.
+      const sttLanguage = sttResult.language as DetectedLanguage;
+      const transcriptLanguage = detectLanguageFromTranscript(transcript);
+      const langSession = sessionManager.getSession(callId)!;
+
+      // Answering the language question asked on an earlier turn.
+      if (langSession.languageAsked && !langSession.languageConfirmed) {
+        const chosen = interpretLanguageAnswer(transcript);
+        if (chosen) {
+          sessionManager.updateSession(callId, {
+            language: chosen,
+            languageConfirmed: true,
+          });
+          log.info({ msg: 'Language chosen by caller', language: chosen });
+          await speak(chosen === 'en' ? LANGUAGE_ACK_EN : LANGUAGE_ACK_HI);
+          sessionManager.updateSession(callId, { state: 'listening' });
+          processingUtterance = false;
+          return;
+        }
+        // Answer did not name a language — keep the best guess and
+        // never ask again, instead of looping the question.
+        const bestGuess = resolveCallLanguage(
+          langSession.language as SessionLanguage,
+          sttLanguage,
+          sttResult.confidence,
+          transcriptLanguage
+        );
+        sessionManager.updateSession(callId, {
+          language: bestGuess.language,
+          languageConfirmed: true,
+        });
+        log.info({ msg: 'Language answer unclear, keeping best guess', language: bestGuess.language });
+      } else if (
+        isLanguageUncertain(sttResult.confidence, sttLanguage, transcriptLanguage) &&
+        !langSession.languageAsked &&
+        !langSession.languageConfirmed
+      ) {
+        // Uncertain language — ask once, politely, and remember the
+        // answer next turn. This turn's content is set aside.
+        sessionManager.updateSession(callId, { languageAsked: true });
+        log.info({ msg: 'Language uncertain, asking caller once', sttLanguage, transcriptLanguage });
+        await speak(LANGUAGE_ASK_PROMPT);
+        sessionManager.updateSession(callId, { state: 'listening' });
+        processingUtterance = false;
+        return;
+      } else {
+        const resolved = resolveCallLanguage(
+          langSession.language as SessionLanguage,
+          sttLanguage,
+          sttResult.confidence,
+          transcriptLanguage
+        );
+        sessionManager.updateSession(callId, {
+          language: resolved.language,
+          languageConfirmed: resolved.confirmed,
+        });
+      }
+
       // 6. End keywords
-      if (containsAnyWord(transcript, END_KEYWORDS)) {
+      if (isEndRequest(transcript)) {
         await speakAndMaybeEnd(GOODBYE, true);
         processingUtterance = false;
         return;
       }
 
+      // 6b. Answer to the human-help offer (after 3 failed attempts).
+      const escSession = sessionManager.getSession(callId)!;
+      if (escSession.escalationOffered) {
+        const answer = interpretEscalationAnswer(transcript);
+        if (answer === 'accept') {
+          // No trusted contacts are configured yet (Phase 3). Say so
+          // honestly and end politely — never invent a contact.
+          log.warn({ msg: 'Human help accepted, but no contact configured' });
+          sessionManager.updateSession(callId, { escalationOffered: false });
+          await speak(NO_CONTACT_MESSAGE);
+          await speakAndMaybeEnd(GOODBYE, true);
+          processingUtterance = false;
+          return;
+        }
+        if (answer === 'decline') {
+          sessionManager.updateSession(callId, {
+            escalationOffered: false,
+            retryCount: 0,
+          });
+          await speak(ESCALATION_DECLINED_MESSAGE);
+          sessionManager.updateSession(callId, { state: 'listening' });
+          processingUtterance = false;
+          return;
+        }
+        // Unclear answer — treat this turn as a fresh question.
+        sessionManager.updateSession(callId, {
+          escalationOffered: false,
+          retryCount: 0,
+        });
+        log.info({ msg: 'Escalation answer unclear, treating turn as a new question' });
+      }
+
+      // 7a. Simplify request — rephrase the last answer in at most 2
+      // very short sentences, in the caller's language. Checked
+      // before repeat: "dobara samjhao" means explain again simply.
+      const simplifySession = sessionManager.getSession(callId)!;
+      if (isSimplifyRequest(transcript)) {
+        const lastAnswer = getLastModelAnswer(simplifySession.history);
+        if (lastAnswer) {
+          const simplified = await simplifyLastAnswer(
+            lastAnswer,
+            simplifySession.language,
+            callId
+          );
+          const afterSimplify = sessionManager.getSession(callId)!;
+          sessionManager.updateSession(callId, {
+            history: [...afterSimplify.history, { role: 'model' as const, text: simplified }].slice(-6),
+          });
+          await speak(simplified);
+          sessionManager.updateSession(callId, { state: 'listening' });
+          processingUtterance = false;
+          return;
+        }
+        // No previous answer to simplify — fall through and let the
+        // normal flow answer the question.
+      }
+
       // 7. Repeat request
       const currentSession = sessionManager.getSession(callId)!;
-      if (containsAnyWord(transcript, REPEAT_KEYWORDS)) {
-        const lastModelTurn = [...currentSession.history].reverse().find(t => t.role === 'model');
-        if (lastModelTurn) {
-          await speak(lastModelTurn.text);
+      if (isRepeatRequest(transcript)) {
+        const lastAnswer = getLastModelAnswer(currentSession.history);
+        if (lastAnswer) {
+          await speak(lastAnswer);
         } else {
           await speak(GREETING);
         }
+        sessionManager.updateSession(callId, { state: 'listening' });
+        processingUtterance = false;
+        return;
+      }
+
+      // 7b. Answer to a pending reminder confirmation. End, simplify
+      // and repeat above take priority, so "dobara batao" repeats the
+      // confirmation and "samajh nahi aaya" simplifies it instead of
+      // being misread as a "no".
+      const remSession = sessionManager.getSession(callId)!;
+      if (remSession.pendingReminder) {
+        const pending = remSession.pendingReminder;
+        const decision = confirmReminder(transcript);
+        if (decision === 'confirm') {
+          sessionManager.updateSession(callId, { pendingReminder: null });
+          const saved = await saveReminderToDb(
+            pending,
+            remSession.phoneMasked,
+            remSession.phoneRaw
+          );
+          const message = saved
+            ? remSession.language === 'en'
+              ? REMINDER_SAVED_EN
+              : REMINDER_SAVED_HI
+            : ERROR_MSG;
+          const afterSave = sessionManager.getSession(callId)!;
+          sessionManager.updateSession(callId, {
+            history: [...afterSave.history, { role: 'model' as const, text: message }].slice(-6),
+          });
+          await speak(message);
+          sessionManager.updateSession(callId, { state: 'listening' });
+          processingUtterance = false;
+          return;
+        }
+        if (decision === 'reject') {
+          sessionManager.updateSession(callId, { pendingReminder: null });
+          const message =
+            remSession.language === 'en' ? REMINDER_CANCELLED_EN : REMINDER_CANCELLED_HI;
+          const afterReject = sessionManager.getSession(callId)!;
+          sessionManager.updateSession(callId, {
+            history: [...afterReject.history, { role: 'model' as const, text: message }].slice(-6),
+          });
+          await speak(message);
+          sessionManager.updateSession(callId, { state: 'listening' });
+          processingUtterance = false;
+          return;
+        }
+        // Unclear — ask the confirmation again, keep it pending.
+        log.info({ msg: 'Reminder confirmation unclear, asking again' });
+        await speak(
+          formatReminderConfirmation(pending.task, pending.timeIst, pending.repeat, remSession.language)
+        );
         sessionManager.updateSession(callId, { state: 'listening' });
         processingUtterance = false;
         return;
@@ -293,7 +530,9 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
         return;
       }
 
-      // 12. Update language & history
+      // 12. Update history. The session language is NOT overwritten
+      // here — it comes from STT on every good turn (step 5b), not
+      // from the language of the model's reply.
       const finalSession = sessionManager.getSession(callId)!;
       const updatedHistory = [
         ...finalSession.history,
@@ -301,7 +540,6 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
       ];
       sessionManager.updateSession(callId, {
         history: updatedHistory.slice(-6),
-        language: llmResponse.language,
       });
 
       // 13. Handle medicine disclaimer — append if needed
@@ -311,40 +549,25 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
         responseText += ' ' + (safetyCheck.response ?? '');
       }
 
-      // 14. Handle reminder extraction
+      // 14. Handle reminder extraction — confirm first, save later.
+      // Nothing is written to the database here. The reminder is held
+      // as pending, read back to the caller, and saved only when the
+      // caller says yes on the next turn (step 7b). This is the
+      // confirm-before-action rule: an uncertain extraction must
+      // never create a reminder on its own.
       if (llmResponse.reminderExtracted) {
         const { task, timeIst, repeat } = llmResponse.reminderExtracted;
-        log.info({ msg: 'Reminder extracted', task, timeIst, repeat });
+        log.info({ msg: 'Reminder extracted, awaiting confirmation', task, timeIst, repeat });
         const finalS = sessionManager.getSession(callId)!;
-
-        // Convert the extracted IST time to a UTC ISO string before
-        // storing. Previously the raw IST string was stored in
-        // remind_at_utc, so reminders fired 5h30m early.
-        let remindAtUtc: string | null = null;
-        try {
-          if (!task || !timeIst) {
-            throw new Error('Reminder extraction missing task or time');
-          }
-          remindAtUtc = istToUtc(timeIst).toISOString();
-        } catch (convErr) {
-          log.error({ msg: 'Invalid reminder time, not saving reminder', task, timeIst, err: convErr });
-        }
-
-        if (remindAtUtc) {
-          try {
-            await supabase.from('reminders').insert({
-              phone_masked: finalS.phoneMasked,
-              phone_raw: finalS.phoneRaw,
-              task,
-              remind_at_utc: remindAtUtc,
-              repeat,
-              status: 'pending',
-              attempts: 0,
-            });
-          } catch (dbErr) {
-            log.error({ msg: 'Failed to save reminder', err: dbErr });
-          }
-        }
+        const confirmation = formatReminderConfirmation(task, timeIst, repeat, finalS.language);
+        sessionManager.updateSession(callId, {
+          pendingReminder: llmResponse.reminderExtracted,
+          history: [...finalS.history, { role: 'model' as const, text: confirmation }].slice(-6),
+        });
+        await speak(confirmation);
+        sessionManager.updateSession(callId, { state: 'listening' });
+        processingUtterance = false;
+        return;
       }
 
       // 15. Stream TTS response

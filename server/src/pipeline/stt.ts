@@ -1,5 +1,10 @@
 import { config } from '../config';
 import { createCallLogger } from '../logger';
+import {
+  normalizeSttLanguage,
+  resolveSttLanguageCode,
+  type SessionLanguage,
+} from './language';
 
 export interface SttResult {
   transcript: string;
@@ -27,12 +32,22 @@ function pcmToWav(pcmBuffer: Buffer): Buffer {
   return Buffer.concat([wavHeader, pcmBuffer]);
 }
 
-async function doTranscribe(wavBuffer: Buffer, callId: string): Promise<SttResult> {
+async function doTranscribe(
+  wavBuffer: Buffer,
+  callId: string,
+  languageHint?: SessionLanguage
+): Promise<SttResult> {
   const formData = new FormData();
   const blob = new Blob([wavBuffer], { type: 'audio/wav' });
   formData.append('file', blob, `${callId}.wav`);
   formData.append('model', config.sarvamSttModel);
-  formData.append('language_code', 'hi-IN');
+  // No hardcoded language: the caller's known language is the best
+  // hint (hinglish → hi-IN on the v2 model); otherwise the configured
+  // default, or 'auto' on Saaras v4. See pipeline/language.ts.
+  formData.append(
+    'language_code',
+    resolveSttLanguageCode(config.sarvamSttLanguage, config.sarvamSttModel, languageHint)
+  );
 
   const response = await fetch('https://api.sarvam.ai/speech-to-text', {
     method: 'POST',
@@ -49,26 +64,34 @@ async function doTranscribe(wavBuffer: Buffer, callId: string): Promise<SttResul
 
   const data = (await response.json()) as { transcript?: string; language_code?: string; confidence?: number };
   const transcript = data.transcript || '';
-  const language_code = data.language_code || 'hi';
+  // Sarvam returns a provider code ('hi-IN'); normalise it to a
+  // session language ('hi') so the caller-facing code never has to
+  // guess what 'hi-IN' means. Unknown codes stay 'unknown'.
+  const language = normalizeSttLanguage(data.language_code || '');
   const confidence = data.confidence || 0;
 
   const wordCount = transcript.trim().split(/\s+/).filter(Boolean).length;
   const lowConfidence = confidence < 0.6 || wordCount < 2;
 
-  return { transcript, confidence, language: language_code, wordCount, lowConfidence };
+  return { transcript, confidence, language, wordCount, lowConfidence };
 }
 
-export async function transcribeAudio(audioBuffer: Buffer, callId: string): Promise<SttResult> {
+export async function transcribeAudio(
+  audioBuffer: Buffer,
+  callId: string,
+  languageHint?: SessionLanguage
+): Promise<SttResult> {
   const log = createCallLogger(callId, '');
   const wavBuffer = pcmToWav(audioBuffer);
 
   try {
     log.info({ msg: 'STT request start', bytes: audioBuffer.length });
-    const result = await doTranscribe(wavBuffer, callId);
+    const result = await doTranscribe(wavBuffer, callId, languageHint);
     log.info({
       msg: 'STT result',
       transcript: result.transcript.substring(0, 80),
       confidence: result.confidence,
+      language: result.language,
       wordCount: result.wordCount,
       lowConfidence: result.lowConfidence,
     });
@@ -76,7 +99,7 @@ export async function transcribeAudio(audioBuffer: Buffer, callId: string): Prom
   } catch (err) {
     log.warn({ msg: 'STT first attempt failed, retrying', err });
     try {
-      const result = await doTranscribe(wavBuffer, callId);
+      const result = await doTranscribe(wavBuffer, callId, languageHint);
       return result;
     } catch (retryErr) {
       log.error({ msg: 'STT retry failed', err: retryErr });
