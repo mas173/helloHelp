@@ -20,8 +20,8 @@ import {
   interpretEscalationAnswer,
   shouldEscalate,
 } from './clarification';
-import { istToUtc } from '../reminders/parser';
-import { generateResponse, searchSchemes, simplifyLastAnswer } from '../pipeline/llm';
+import { confirmReminder, formatReminderConfirmation, istToUtc } from '../reminders/parser';
+import { generateResponse, searchSchemes, simplifyLastAnswer, type ReminderExtraction } from '../pipeline/llm';
 import {
   getLastModelAnswer,
   isEndRequest,
@@ -44,6 +44,10 @@ const ERROR_MSG = 'Maaf kijiye, abhi dikkat hai. Thodi der baad call kijiye.';
 const LANGUAGE_ASK_PROMPT = 'Aap Hindi mein baat karna pasand karenge ya English mein?';
 const LANGUAGE_ACK_HI = 'Theek hai, main Hindi mein baat karunga.';
 const LANGUAGE_ACK_EN = 'Okay, I will speak in English.';
+const REMINDER_SAVED_HI = 'Theek hai, reminder set kar diya hai.';
+const REMINDER_SAVED_EN = 'Okay, your reminder is set.';
+const REMINDER_CANCELLED_HI = 'Theek hai, reminder set nahi kiya.';
+const REMINDER_CANCELLED_EN = "Okay, I won't set the reminder.";
 
 // IST offset
 const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
@@ -186,6 +190,45 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
       log.info({ msg: 'Call saved to DB', durationSeconds });
     } catch (err) {
       log.error({ msg: 'Failed to save call to DB', err });
+    }
+  }
+
+  async function saveReminderToDb(
+    reminder: ReminderExtraction,
+    phoneMasked: string,
+    phoneRaw: string
+  ): Promise<boolean> {
+    const { task, timeIst, repeat } = reminder;
+
+    // Convert the extracted IST time to a UTC ISO string before
+    // storing. A raw IST string here would fire the reminder 5h30m
+    // early (fixed in Phase 0).
+    let remindAtUtc: string | null = null;
+    try {
+      if (!task || !timeIst) {
+        throw new Error('Reminder extraction missing task or time');
+      }
+      remindAtUtc = istToUtc(timeIst).toISOString();
+    } catch (convErr) {
+      log.error({ msg: 'Invalid reminder time, not saving reminder', task, timeIst, err: convErr });
+      return false;
+    }
+
+    try {
+      await supabase.from('reminders').insert({
+        phone_masked: phoneMasked,
+        phone_raw: phoneRaw,
+        task,
+        remind_at_utc: remindAtUtc,
+        repeat,
+        status: 'pending',
+        attempts: 0,
+      });
+      log.info({ msg: 'Reminder saved', task, remindAtUtc, repeat });
+      return true;
+    } catch (dbErr) {
+      log.error({ msg: 'Failed to save reminder', err: dbErr });
+      return false;
     }
   }
 
@@ -404,6 +447,58 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
         return;
       }
 
+      // 7b. Answer to a pending reminder confirmation. End, simplify
+      // and repeat above take priority, so "dobara batao" repeats the
+      // confirmation and "samajh nahi aaya" simplifies it instead of
+      // being misread as a "no".
+      const remSession = sessionManager.getSession(callId)!;
+      if (remSession.pendingReminder) {
+        const pending = remSession.pendingReminder;
+        const decision = confirmReminder(transcript);
+        if (decision === 'confirm') {
+          sessionManager.updateSession(callId, { pendingReminder: null });
+          const saved = await saveReminderToDb(
+            pending,
+            remSession.phoneMasked,
+            remSession.phoneRaw
+          );
+          const message = saved
+            ? remSession.language === 'en'
+              ? REMINDER_SAVED_EN
+              : REMINDER_SAVED_HI
+            : ERROR_MSG;
+          const afterSave = sessionManager.getSession(callId)!;
+          sessionManager.updateSession(callId, {
+            history: [...afterSave.history, { role: 'model' as const, text: message }].slice(-6),
+          });
+          await speak(message);
+          sessionManager.updateSession(callId, { state: 'listening' });
+          processingUtterance = false;
+          return;
+        }
+        if (decision === 'reject') {
+          sessionManager.updateSession(callId, { pendingReminder: null });
+          const message =
+            remSession.language === 'en' ? REMINDER_CANCELLED_EN : REMINDER_CANCELLED_HI;
+          const afterReject = sessionManager.getSession(callId)!;
+          sessionManager.updateSession(callId, {
+            history: [...afterReject.history, { role: 'model' as const, text: message }].slice(-6),
+          });
+          await speak(message);
+          sessionManager.updateSession(callId, { state: 'listening' });
+          processingUtterance = false;
+          return;
+        }
+        // Unclear — ask the confirmation again, keep it pending.
+        log.info({ msg: 'Reminder confirmation unclear, asking again' });
+        await speak(
+          formatReminderConfirmation(pending.task, pending.timeIst, pending.repeat, remSession.language)
+        );
+        sessionManager.updateSession(callId, { state: 'listening' });
+        processingUtterance = false;
+        return;
+      }
+
       // 8. Add user turn to history
       const updatedSession = sessionManager.getSession(callId)!;
       const history = [...updatedSession.history, { role: 'user' as const, text: transcript }];
@@ -454,40 +549,25 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
         responseText += ' ' + (safetyCheck.response ?? '');
       }
 
-      // 14. Handle reminder extraction
+      // 14. Handle reminder extraction — confirm first, save later.
+      // Nothing is written to the database here. The reminder is held
+      // as pending, read back to the caller, and saved only when the
+      // caller says yes on the next turn (step 7b). This is the
+      // confirm-before-action rule: an uncertain extraction must
+      // never create a reminder on its own.
       if (llmResponse.reminderExtracted) {
         const { task, timeIst, repeat } = llmResponse.reminderExtracted;
-        log.info({ msg: 'Reminder extracted', task, timeIst, repeat });
+        log.info({ msg: 'Reminder extracted, awaiting confirmation', task, timeIst, repeat });
         const finalS = sessionManager.getSession(callId)!;
-
-        // Convert the extracted IST time to a UTC ISO string before
-        // storing. Previously the raw IST string was stored in
-        // remind_at_utc, so reminders fired 5h30m early.
-        let remindAtUtc: string | null = null;
-        try {
-          if (!task || !timeIst) {
-            throw new Error('Reminder extraction missing task or time');
-          }
-          remindAtUtc = istToUtc(timeIst).toISOString();
-        } catch (convErr) {
-          log.error({ msg: 'Invalid reminder time, not saving reminder', task, timeIst, err: convErr });
-        }
-
-        if (remindAtUtc) {
-          try {
-            await supabase.from('reminders').insert({
-              phone_masked: finalS.phoneMasked,
-              phone_raw: finalS.phoneRaw,
-              task,
-              remind_at_utc: remindAtUtc,
-              repeat,
-              status: 'pending',
-              attempts: 0,
-            });
-          } catch (dbErr) {
-            log.error({ msg: 'Failed to save reminder', err: dbErr });
-          }
-        }
+        const confirmation = formatReminderConfirmation(task, timeIst, repeat, finalS.language);
+        sessionManager.updateSession(callId, {
+          pendingReminder: llmResponse.reminderExtracted,
+          history: [...finalS.history, { role: 'model' as const, text: confirmation }].slice(-6),
+        });
+        await speak(confirmation);
+        sessionManager.updateSession(callId, { state: 'listening' });
+        processingUtterance = false;
+        return;
       }
 
       // 15. Stream TTS response

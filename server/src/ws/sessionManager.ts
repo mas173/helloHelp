@@ -1,5 +1,5 @@
 import { maskPhone } from '../config';
-import type { Turn } from '../pipeline/llm';
+import type { ReminderExtraction, Turn } from '../pipeline/llm';
 
 // ─── State types ─────────────────────────────────────────────────────────────
 
@@ -22,6 +22,11 @@ export interface SessionState {
   languageAsked: boolean;
   /** True while the caller is being offered human help after repeated misunderstandings. */
   escalationOffered: boolean;
+  /**
+   * A reminder extracted by the LLM, waiting for the caller's yes/no.
+   * It is saved only on confirmation — never directly on extraction.
+   */
+  pendingReminder: ReminderExtraction | null;
   startedAt: Date;
   safetyFlag?: string;
   currentTtsPcmChunks: Buffer[];
@@ -46,6 +51,7 @@ class SessionManager {
       languageConfirmed: false,
       languageAsked: false,
       escalationOffered: false,
+      pendingReminder: null,
       startedAt: new Date(),
       currentTtsPcmChunks: [],
       isSpeaking: false,

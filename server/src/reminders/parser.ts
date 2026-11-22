@@ -182,6 +182,21 @@ export function formatReminderConfirmation(
   return `${timeIst} baje "${task}" ka reminder${repeatStr} set kar dun? Haan ya na boliye.`;
 }
 
+// ─── Reminder confirmation ──────────────────────────────────────────────────
+
+/**
+ * Interprets the caller's answer to a reminder confirmation
+ * ("8 baje dawai? Haan ya na boliye").
+ * 'haan' / 'yes' → confirm and save; 'nahi' / 'no' → reject and
+ * discard; anything else → unclear, and the confirmation is asked
+ * again.
+ */
+export function confirmReminder(answer: string): 'confirm' | 'reject' | 'unclear' {
+  if (isAffirmative(answer)) return 'confirm';
+  if (isNegative(answer)) return 'reject';
+  return 'unclear';
+}
+
 // ─── Affirmative / Negative detection ────────────────────────────────────────
 
 const AFFIRMATIVES = [
