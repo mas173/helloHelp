@@ -1,0 +1,71 @@
+import { maskPhone } from '../config';
+import type { Turn } from '../pipeline/llm';
+
+// ─── State types ─────────────────────────────────────────────────────────────
+
+export type SessionStatus = 'greeting' | 'listening' | 'thinking' | 'speaking' | 'ended';
+
+export interface SessionState {
+  callId: string;
+  phoneMasked: string;
+  phoneRaw: string;
+  state: SessionStatus;
+  history: Turn[];
+  silenceTimer?: NodeJS.Timeout;
+  retryCount: number;
+  silencePromptCount: number;
+  userId?: string;
+  language: string;
+  startedAt: Date;
+  safetyFlag?: string;
+  currentTtsPcmChunks: Buffer[];
+  isSpeaking: boolean;
+}
+
+// ─── SessionManager ───────────────────────────────────────────────────────────
+
+class SessionManager {
+  private sessions = new Map<string, SessionState>();
+
+  createSession(callId: string, phoneRaw: string): SessionState {
+    const session: SessionState = {
+      callId,
+      phoneMasked: maskPhone(phoneRaw),
+      phoneRaw,
+      state: 'greeting',
+      history: [],
+      retryCount: 0,
+      silencePromptCount: 0,
+      language: 'hi',
+      startedAt: new Date(),
+      currentTtsPcmChunks: [],
+      isSpeaking: false,
+    };
+    this.sessions.set(callId, session);
+    return session;
+  }
+
+  getSession(callId: string): SessionState | undefined {
+    return this.sessions.get(callId);
+  }
+
+  updateSession(callId: string, partial: Partial<SessionState>): void {
+    const session = this.sessions.get(callId);
+    if (!session) return;
+    Object.assign(session, partial);
+  }
+
+  deleteSession(callId: string): void {
+    const session = this.sessions.get(callId);
+    if (session?.silenceTimer) {
+      clearTimeout(session.silenceTimer);
+    }
+    this.sessions.delete(callId);
+  }
+
+  getAllActive(): SessionState[] {
+    return Array.from(this.sessions.values());
+  }
+}
+
+export const sessionManager = new SessionManager();

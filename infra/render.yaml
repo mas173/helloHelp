@@ -1,0 +1,33 @@
+services:
+  - type: web
+    name: hellohelp
+    runtime: docker
+    plan: starter
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: 3000
+      - key: SARVAM_API_KEY
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: EXOTEL_SID
+        sync: false
+      - key: EXOTEL_TOKEN
+        sync: false
+      - key: EXOTEL_SUBDOMAIN
+        sync: false
+      - key: EXOTEL_CALLER_ID
+        sync: false
+      - key: EXOTEL_APP_ID
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SERVICE_KEY
+        sync: false
+      - key: BASE_URL
+        sync: false
+      - key: API_KEY
+        generateValue: true
+    healthCheckPath: /health

@@ -1,0 +1,429 @@
+import WebSocket from 'ws';
+import { IncomingMessage } from 'http';
+import { sessionManager } from './sessionManager';
+import { transcribeAudio } from '../pipeline/stt';
+import { synthesize, synthesizeStream } from '../pipeline/tts';
+import { checkSafety } from '../pipeline/safety';
+import { generateResponse, searchSchemes } from '../pipeline/llm';
+import { createCallLogger } from '../logger';
+import { supabase } from '../db/client';
+
+// ─── Constants ────────────────────────────────────────────────────────────────
+
+const SILENCE_THRESHOLD = 300;
+const END_OF_SPEECH_MS = 1500;
+const ABSOLUTE_SILENCE_MS = 8000;
+
+const GREETING = 'Namaste! Main HelloHelp hoon, ek AI sahayak. Aap kya poochna chahte hain?';
+const SILENCE_PROMPT = 'Kya aap wahan hain? Aap boliye.';
+const LOW_CONF_PROMPT = 'Maaf kijiye, mujhe theek se sunai nahi diya. Dobara boliye?';
+const LOW_CONF_PROMPT_2 = 'Thoda dheere aur phone paas rakhkar boliye.';
+const GOODBYE = 'Dhanyavaad, apna khayal rakhiye.';
+const ERROR_MSG = 'Maaf kijiye, abhi dikkat hai. Thodi der baad call kijiye.';
+
+const END_KEYWORDS = ['bas', 'band karo', 'bye', 'goodbye', 'alvida'];
+const REPEAT_KEYWORDS = ['repeat', 'dobara batao', 'dobara', 'phir se'];
+
+// IST offset
+const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
+
+// ─── Helpers ──────────────────────────────────────────────────────────────────
+
+function calculateRms(buffer: Buffer): number {
+  let sum = 0;
+  for (let i = 0; i < buffer.length - 1; i += 2) {
+    const sample = buffer.readInt16LE(i);
+    sum += sample * sample;
+  }
+  return Math.sqrt(sum / (buffer.length / 2));
+}
+
+function getIstTimeString(): string {
+  const now = new Date(Date.now() + IST_OFFSET_MS);
+  return `${now.toISOString().replace('T', ' ').substring(0, 19)} IST`;
+}
+
+function splitIntoSentences(text: string): string[] {
+  return text.split(/(?<=[।.!?])\s+/).filter(s => s.trim().length > 0);
+}
+
+function containsAnyWord(text: string, words: string[]): boolean {
+  const lower = text.toLowerCase();
+  return words.some(w => lower.includes(w));
+}
+
+// ─── Main handler ─────────────────────────────────────────────────────────────
+
+export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void {
+  // Extract callId and phone from query params (Exotel passes these)
+  const url = new URL(req.url ?? '/', `http://${req.headers.host}`);
+  const callId = url.searchParams.get('callId') ?? `call_${Date.now()}`;
+  const phoneRaw = url.searchParams.get('phone') ?? 'unknown';
+
+  const session = sessionManager.createSession(callId, phoneRaw);
+  const log = createCallLogger(callId, session.phoneMasked);
+
+  log.info({ msg: 'Voice WebSocket connected' });
+
+  // Audio accumulation
+  let audioBuffer: Buffer = Buffer.alloc(0);
+  let speechBuffer: Buffer = Buffer.alloc(0); // buffer during active speech
+  let hasSpeech = false;
+  let endOfSpeechTimer: NodeJS.Timeout | null = null;
+  let absoluteSilenceTimer: NodeJS.Timeout | null = null;
+  let bargeIn = false;
+  let processingUtterance = false;
+
+  // ── Helpers ──
+
+  function resetSilenceTimers() {
+    if (endOfSpeechTimer) {
+      clearTimeout(endOfSpeechTimer);
+      endOfSpeechTimer = null;
+    }
+    if (absoluteSilenceTimer) {
+      clearTimeout(absoluteSilenceTimer);
+      absoluteSilenceTimer = null;
+    }
+  }
+
+  function startAbsoluteSilenceTimer() {
+    if (absoluteSilenceTimer) return;
+    absoluteSilenceTimer = setTimeout(async () => {
+      const s = sessionManager.getSession(callId);
+      if (!s || s.state === 'ended') return;
+
+      if (s.silencePromptCount >= 2) {
+        await speakAndMaybeEnd(GOODBYE, true);
+        return;
+      }
+      sessionManager.updateSession(callId, { silencePromptCount: s.silencePromptCount + 1 });
+      await speak(SILENCE_PROMPT);
+      absoluteSilenceTimer = null;
+      startAbsoluteSilenceTimer();
+    }, ABSOLUTE_SILENCE_MS);
+  }
+
+  function sendPcm(pcm: Buffer) {
+    if (ws.readyState === WebSocket.OPEN) {
+      ws.send(pcm);
+    }
+  }
+
+  async function speak(text: string): Promise<void> {
+    const s = sessionManager.getSession(callId);
+    if (!s || s.state === 'ended') return;
+
+    sessionManager.updateSession(callId, { state: 'speaking', isSpeaking: true });
+    bargeIn = false;
+
+    const sentences = splitIntoSentences(text);
+    try {
+      await synthesizeStream(
+        sentences,
+        s.language === 'hi' ? 'hi-IN' : s.language === 'en' ? 'en-IN' : 'hi-IN',
+        (pcm: Buffer) => {
+          if (bargeIn) return; // abort on barge-in
+          sendPcm(pcm);
+        },
+        callId
+      );
+    } catch (err) {
+      log.error({ msg: 'TTS speak error', err });
+    }
+
+    if (!bargeIn) {
+      sessionManager.updateSession(callId, { state: 'listening', isSpeaking: false });
+    } else {
+      sessionManager.updateSession(callId, { isSpeaking: false });
+    }
+  }
+
+  async function speakAndMaybeEnd(text: string, end = false): Promise<void> {
+    await speak(text);
+    if (end) {
+      sessionManager.updateSession(callId, { state: 'ended' });
+      ws.close();
+    }
+  }
+
+  async function saveCallToDb(): Promise<void> {
+    const s = sessionManager.getSession(callId);
+    if (!s) return;
+
+    const lastModelTurn = [...s.history].reverse().find(t => t.role === 'model');
+    const summary = lastModelTurn?.text?.substring(0, 200) ?? '';
+    const durationSeconds = Math.round((Date.now() - s.startedAt.getTime()) / 1000);
+
+    try {
+      await supabase.from('calls').insert({
+        started_at: s.startedAt.toISOString(),
+        ended_at: new Date().toISOString(),
+        duration_seconds: durationSeconds,
+        summary,
+        language: s.language,
+        safety_flag: s.safetyFlag ?? null,
+        turn_count: s.history.filter(t => t.role === 'user').length,
+        transcript_turns: s.history.map(t => ({ role: t.role, text: t.text, ts: Date.now() })),
+      });
+      log.info({ msg: 'Call saved to DB', durationSeconds });
+    } catch (err) {
+      log.error({ msg: 'Failed to save call to DB', err });
+    }
+  }
+
+  async function processUtterance(utterancePcm: Buffer): Promise<void> {
+    if (processingUtterance) return;
+    processingUtterance = true;
+
+    const s = sessionManager.getSession(callId);
+    if (!s || s.state === 'ended') {
+      processingUtterance = false;
+      return;
+    }
+
+    sessionManager.updateSession(callId, { state: 'thinking' });
+
+    try {
+      // 1. Safety check on raw audio length guard
+      if (utterancePcm.length < 400) {
+        // Too short — ignore
+        sessionManager.updateSession(callId, { state: 'listening' });
+        processingUtterance = false;
+        return;
+      }
+
+      // 2. Transcribe
+      let sttResult;
+      try {
+        sttResult = await transcribeAudio(utterancePcm, callId);
+      } catch {
+        await speak(ERROR_MSG);
+        sessionManager.updateSession(callId, { state: 'listening' });
+        processingUtterance = false;
+        return;
+      }
+
+      const transcript = sttResult.transcript.trim();
+
+      // 3. Safety check on transcript
+      if (transcript) {
+        const safety = checkSafety(transcript);
+        if (safety.action === 'emergency') {
+          log.warn({ msg: 'Emergency safety triggered', transcript });
+          sessionManager.updateSession(callId, { safetyFlag: 'emergency' });
+          await speakAndMaybeEnd(safety.response ?? GOODBYE, true);
+          processingUtterance = false;
+          return;
+        }
+        if (safety.action !== 'pass' && safety.action !== 'medicine_disclaimer') {
+          sessionManager.updateSession(callId, { safetyFlag: safety.action });
+          await speak(safety.response ?? '');
+          sessionManager.updateSession(callId, { state: 'listening' });
+          processingUtterance = false;
+          return;
+        }
+      }
+
+      // 4. Low confidence check
+      if (sttResult.lowConfidence || !transcript) {
+        const currentSession = sessionManager.getSession(callId)!;
+        const retries = currentSession.retryCount + 1;
+        sessionManager.updateSession(callId, { retryCount: retries });
+        const prompt = retries >= 2 ? LOW_CONF_PROMPT_2 : LOW_CONF_PROMPT;
+        await speak(prompt);
+        sessionManager.updateSession(callId, { state: 'listening' });
+        processingUtterance = false;
+        return;
+      }
+
+      // 5. Reset retry count on good transcript
+      sessionManager.updateSession(callId, { retryCount: 0 });
+
+      // 6. End keywords
+      if (containsAnyWord(transcript, END_KEYWORDS)) {
+        await speakAndMaybeEnd(GOODBYE, true);
+        processingUtterance = false;
+        return;
+      }
+
+      // 7. Repeat request
+      const currentSession = sessionManager.getSession(callId)!;
+      if (containsAnyWord(transcript, REPEAT_KEYWORDS)) {
+        const lastModelTurn = [...currentSession.history].reverse().find(t => t.role === 'model');
+        if (lastModelTurn) {
+          await speak(lastModelTurn.text);
+        } else {
+          await speak(GREETING);
+        }
+        sessionManager.updateSession(callId, { state: 'listening' });
+        processingUtterance = false;
+        return;
+      }
+
+      // 8. Add user turn to history
+      const updatedSession = sessionManager.getSession(callId)!;
+      const history = [...updatedSession.history, { role: 'user' as const, text: transcript }];
+      sessionManager.updateSession(callId, { history: history.slice(-6) });
+
+      // 9. Search schemes
+      const schemeContext = await searchSchemes(transcript);
+
+      // 10. Build extra context (IST time for reminders)
+      let contextNote: string | undefined = schemeContext || undefined;
+      if (/remind|yaad|time|baj[ae]|kal|aaj/i.test(transcript)) {
+        const timeNote = `Current time: ${getIstTimeString()}`;
+        contextNote = contextNote ? `${timeNote}\n${contextNote}` : timeNote;
+      }
+
+      // 11. LLM
+      let llmResponse;
+      try {
+        llmResponse = await generateResponse(
+          transcript,
+          updatedSession.history,
+          contextNote,
+          callId
+        );
+      } catch {
+        await speak(ERROR_MSG);
+        sessionManager.updateSession(callId, { state: 'listening' });
+        processingUtterance = false;
+        return;
+      }
+
+      // 12. Update language & history
+      const finalSession = sessionManager.getSession(callId)!;
+      const updatedHistory = [
+        ...finalSession.history,
+        { role: 'model' as const, text: llmResponse.text },
+      ];
+      sessionManager.updateSession(callId, {
+        history: updatedHistory.slice(-6),
+        language: llmResponse.language,
+      });
+
+      // 13. Handle medicine disclaimer — append if needed
+      let responseText = llmResponse.text;
+      const safetyCheck = checkSafety(transcript);
+      if (safetyCheck.action === 'medicine_disclaimer') {
+        responseText += ' ' + (safetyCheck.response ?? '');
+      }
+
+      // 14. Handle reminder extraction
+      if (llmResponse.reminderExtracted) {
+        const { task, timeIst, repeat } = llmResponse.reminderExtracted;
+        log.info({ msg: 'Reminder extracted', task, timeIst, repeat });
+        const finalS = sessionManager.getSession(callId)!;
+        try {
+          await supabase.from('reminders').insert({
+            phone_masked: finalS.phoneMasked,
+            phone_raw: finalS.phoneRaw,
+            task,
+            remind_at_utc: timeIst, // caller should convert HH:MM IST → UTC
+            repeat,
+            status: 'pending',
+            attempts: 0,
+          });
+        } catch (dbErr) {
+          log.error({ msg: 'Failed to save reminder', err: dbErr });
+        }
+      }
+
+      // 15. Stream TTS response
+      await speak(responseText);
+      sessionManager.updateSession(callId, { state: 'listening' });
+    } catch (err) {
+      log.error({ msg: 'processUtterance error', err });
+      try {
+        await speak(ERROR_MSG);
+      } catch {}
+      sessionManager.updateSession(callId, { state: 'listening' });
+    } finally {
+      processingUtterance = false;
+    }
+  }
+
+  // ── Startup ──
+
+  (async () => {
+    try {
+      sessionManager.updateSession(callId, { state: 'greeting' });
+      await speak(GREETING);
+      sessionManager.updateSession(callId, { state: 'listening' });
+      startAbsoluteSilenceTimer();
+    } catch (err) {
+      log.error({ msg: 'Greeting failed', err });
+    }
+  })().catch(err => log.error({ msg: 'Startup error', err }));
+
+  // ── Incoming audio ──
+
+  ws.on('message', (data: Buffer | ArrayBuffer | Buffer[], isBinary: boolean) => {
+    if (!isBinary) return; // ignore text frames
+
+    const chunk = Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer);
+    const s = sessionManager.getSession(callId);
+    if (!s || s.state === 'ended') return;
+
+    // Barge-in: if speaking, abort
+    if (s.state === 'speaking') {
+      bargeIn = true;
+      sessionManager.updateSession(callId, { state: 'listening', isSpeaking: false });
+    }
+
+    const rms = calculateRms(chunk);
+    audioBuffer = Buffer.concat([audioBuffer, chunk]);
+
+    if (rms > SILENCE_THRESHOLD) {
+      // Active speech
+      hasSpeech = true;
+      speechBuffer = audioBuffer; // capture up to now
+      resetSilenceTimers();
+
+      // Restart absolute silence timer (we have speech activity)
+      if (absoluteSilenceTimer) {
+        clearTimeout(absoluteSilenceTimer);
+        absoluteSilenceTimer = null;
+      }
+      sessionManager.updateSession(callId, { silencePromptCount: 0 });
+    } else {
+      // Silence
+      if (hasSpeech && !endOfSpeechTimer) {
+        // Start end-of-speech countdown
+        endOfSpeechTimer = setTimeout(() => {
+          endOfSpeechTimer = null;
+          const capturedBuffer = speechBuffer;
+          audioBuffer = Buffer.alloc(0);
+          speechBuffer = Buffer.alloc(0);
+          hasSpeech = false;
+          startAbsoluteSilenceTimer();
+          processUtterance(capturedBuffer).catch(err =>
+            log.error({ msg: 'processUtterance async error', err })
+          );
+        }, END_OF_SPEECH_MS);
+      } else if (!hasSpeech) {
+        // Pure silence from start — ensure absolute silence timer running
+        if (!absoluteSilenceTimer) {
+          startAbsoluteSilenceTimer();
+        }
+      }
+    }
+  });
+
+  ws.on('close', async () => {
+    log.info({ msg: 'WebSocket closed' });
+    resetSilenceTimers();
+    if (absoluteSilenceTimer) clearTimeout(absoluteSilenceTimer);
+    await saveCallToDb();
+    sessionManager.deleteSession(callId);
+  });
+
+  ws.on('error', async (err) => {
+    log.error({ msg: 'WebSocket error', err });
+    resetSilenceTimers();
+    if (absoluteSilenceTimer) clearTimeout(absoluteSilenceTimer);
+    await saveCallToDb();
+    sessionManager.deleteSession(callId);
+  });
+}

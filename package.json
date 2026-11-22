@@ -1,0 +1,12 @@
+{
+  "name": "hellohelp",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": ["server", "client"],
+  "scripts": {
+    "dev": "cd server && npm run dev",
+    "build": "cd server && npm run build && cd ../client && npm run build",
+    "start": "cd server && npm start",
+    "test": "cd server && npm test"
+  }
+}

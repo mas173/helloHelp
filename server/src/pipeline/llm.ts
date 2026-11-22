@@ -1,0 +1,201 @@
+import {
+  GoogleGenerativeAI,
+  HarmCategory,
+  HarmBlockThreshold,
+  SchemaType,
+} from '@google/generative-ai';
+import { config } from '../config';
+import { createCallLogger } from '../logger';
+import { supabase } from '../db/client';
+import type { Scheme } from '../db/client';
+
+// ─── Types ──────────────────────────────────────────────────────────────────
+
+export interface Turn {
+  role: 'user' | 'model';
+  text: string;
+}
+
+export interface ReminderExtraction {
+  task: string;
+  timeIst: string;
+  repeat: 'none' | 'daily' | 'weekly';
+}
+
+export interface LlmResponse {
+  text: string;
+  reminderExtracted?: ReminderExtraction;
+  language: string;
+}
+
+// ─── System Prompt ──────────────────────────────────────────────────────────
+
+const SYSTEM_PROMPT = `You are HelloHelp, a warm and helpful AI assistant for elderly Indians.
+Rules:
+1. Reply ONLY in the language the user last spoke (Hindi, English, or Hinglish). Match their language exactly.
+2. Maximum 3 short sentences. Use simple, everyday words like a kind neighbour would.
+3. For government schemes, ONLY use information provided to you. Never invent scheme details.
+4. After giving information, ask: "Kya main aur samjhaun?" (or English equivalent).
+5. If you don't know something, say: "Mujhe pakka nahi pata. Bank ya sarkari helpline se pooch lijiye."
+6. Never give medical dosage advice. Always end medicine answers with doctor disclaimer.
+7. If user says "repeat" or "dobara batao", repeat your last answer simply.
+8. If user says "simple mein batao" or "aasaan bhasha mein", simplify even more.
+9. Be warm, patient, never condescending.`;
+
+// ─── Gemini client ───────────────────────────────────────────────────────────
+
+const genAI = new GoogleGenerativeAI(config.geminiApiKey);
+
+const extractReminderFn = {
+  name: 'extract_reminder',
+  description: 'Extract a reminder or task from the user message',
+  parameters: {
+    type: SchemaType.OBJECT,
+    properties: {
+      task: {
+        type: SchemaType.STRING,
+        description: 'Short description of the reminder task',
+      },
+      time_ist: {
+        type: SchemaType.STRING,
+        description: 'Time in HH:MM 24-hour format (IST)',
+      },
+      repeat: {
+        type: SchemaType.STRING,
+        enum: ['none', 'daily', 'weekly'],
+        description: 'Recurrence frequency',
+      },
+    },
+    required: ['task', 'time_ist', 'repeat'],
+  },
+};
+
+function detectLanguage(text: string): string {
+  const hindiChars = (text.match(/[\u0900-\u097F]/g) || []).length;
+  if (hindiChars > 3) return 'hi';
+  const hindiWords = text.match(/\b(kya|hai|hain|aur|mujhe|aap|yeh|woh|karo|batao|main|hoon)\b/gi) || [];
+  if (hindiWords.length >= 2) return 'hinglish';
+  return 'en';
+}
+
+async function callWithTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  return Promise.race([
+    promise,
+    new Promise<T>((_, reject) => setTimeout(() => reject(new Error('LLM timeout')), ms)),
+  ]);
+}
+
+async function doGenerate(
+  transcript: string,
+  history: Turn[],
+  schemeContext?: string
+): Promise<LlmResponse> {
+  const model = genAI.getGenerativeModel({
+    model: 'gemini-1.5-flash',
+    systemInstruction: SYSTEM_PROMPT,
+    tools: [{ functionDeclarations: [extractReminderFn] }],
+    safetySettings: [
+      { category: HarmCategory.HARM_CATEGORY_HARASSMENT, threshold: HarmBlockThreshold.BLOCK_MEDIUM_AND_ABOVE },
+      { category: HarmCategory.HARM_CATEGORY_HATE_SPEECH, threshold: HarmBlockThreshold.BLOCK_MEDIUM_AND_ABOVE },
+    ],
+  });
+
+  // Build history (keep last 6 turns → 3 pairs)
+  const recentHistory = history.slice(-6);
+  const chatHistory = recentHistory.map(t => ({
+    role: t.role,
+    parts: [{ text: t.text }],
+  }));
+
+  const chat = model.startChat({ history: chatHistory });
+
+  let userMessage = transcript;
+  if (schemeContext) {
+    userMessage = `Context about relevant government scheme:\n${schemeContext}\n\nUser asked: ${transcript}`;
+  }
+
+  const result = await callWithTimeout(chat.sendMessage(userMessage), 15_000);
+  const response = result.response;
+
+  let responseText = '';
+  let reminderExtracted: ReminderExtraction | undefined;
+
+  for (const part of response.candidates?.[0]?.content?.parts ?? []) {
+    if ('text' in part && part.text) {
+      responseText += part.text;
+    } else if ('functionCall' in part && part.functionCall?.name === 'extract_reminder') {
+      const args = part.functionCall.args as {
+        task: string;
+        time_ist: string;
+        repeat: 'none' | 'daily' | 'weekly';
+      };
+      reminderExtracted = {
+        task: args.task,
+        timeIst: args.time_ist,
+        repeat: args.repeat,
+      };
+    }
+  }
+
+  if (!responseText) {
+    responseText = response.text();
+  }
+
+  const language = detectLanguage(responseText);
+  return { text: responseText, reminderExtracted, language };
+}
+
+export async function generateResponse(
+  transcript: string,
+  history: Turn[],
+  schemeContext?: string,
+  callId?: string
+): Promise<LlmResponse> {
+  const log = createCallLogger(callId ?? 'unknown', '');
+  try {
+    log.info({ msg: 'LLM request', transcriptLen: transcript.length });
+    const result = await doGenerate(transcript, history, schemeContext);
+    log.info({ msg: 'LLM response', textLen: result.text.length, language: result.language });
+    return result;
+  } catch (err) {
+    log.warn({ msg: 'LLM first attempt failed, retrying in 2s', err });
+    await new Promise(r => setTimeout(r, 2000));
+    try {
+      const result = await doGenerate(transcript, history, schemeContext);
+      return result;
+    } catch (retryErr) {
+      log.error({ msg: 'LLM retry failed', err: retryErr });
+      throw retryErr;
+    }
+  }
+}
+
+export async function searchSchemes(query: string): Promise<string> {
+  const keywords = query
+    .toLowerCase()
+    .split(/\s+/)
+    .filter(w => w.length > 2);
+
+  if (keywords.length === 0) return '';
+
+  try {
+    const { data, error } = await supabase
+      .from('schemes')
+      .select('name, name_hindi, eligibility, documents, how_to_apply, helpline')
+      .overlaps('keywords', keywords)
+      .limit(1)
+      .single<Scheme>();
+
+    if (error || !data) return '';
+
+    const parts: string[] = [];
+    parts.push(`Scheme: ${data.name}${data.name_hindi ? ` (${data.name_hindi})` : ''}`);
+    if (data.eligibility) parts.push(`Eligibility: ${data.eligibility}`);
+    if (data.documents) parts.push(`Documents needed: ${data.documents}`);
+    if (data.how_to_apply) parts.push(`How to apply: ${data.how_to_apply}`);
+    if (data.helpline) parts.push(`Helpline: ${data.helpline}`);
+    return parts.join('\n');
+  } catch {
+    return '';
+  }
+}

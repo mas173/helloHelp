@@ -1,0 +1,84 @@
+import { z } from 'zod';
+import dotenv from 'dotenv';
+
+dotenv.config();
+
+const isTest = process.env.NODE_ENV === 'test' || Boolean(process.env.VITEST);
+
+const envSchema = z.object({
+  PORT: z.string().default('3000').transform(Number),
+  NODE_ENV: z.string().default(isTest ? 'test' : 'development'),
+  API_KEY: z.string().default(isTest ? 'test_api_key' : '').refine(val => isTest || val.length > 0, 'API_KEY is required'),
+
+  SARVAM_API_KEY: z.string().default(isTest ? 'test_sarvam_key' : '').refine(val => isTest || val.length > 0, 'SARVAM_API_KEY is required'),
+  GEMINI_API_KEY: z.string().default(isTest ? 'test_gemini_key' : '').refine(val => isTest || val.length > 0, 'GEMINI_API_KEY is required'),
+
+  EXOTEL_SID: z.string().default(isTest ? 'test_exotel_sid' : '').refine(val => isTest || val.length > 0, 'EXOTEL_SID is required'),
+  EXOTEL_TOKEN: z.string().default(isTest ? 'test_exotel_token' : '').refine(val => isTest || val.length > 0, 'EXOTEL_TOKEN is required'),
+  EXOTEL_SUBDOMAIN: z.string().default('api.exotel.com'),
+  EXOTEL_CALLER_ID: z.string().default(isTest ? '08012345678' : '').refine(val => isTest || val.length > 0, 'EXOTEL_CALLER_ID is required'),
+  EXOTEL_APP_ID: z.string().default(isTest ? 'test_app_id' : '').refine(val => isTest || val.length > 0, 'EXOTEL_APP_ID is required'),
+
+  SUPABASE_URL: z.string().default(isTest ? 'https://example.supabase.co' : '').refine(val => isTest || z.string().url().safeParse(val).success, 'SUPABASE_URL must be a valid URL'),
+  SUPABASE_SERVICE_KEY: z.string().default(isTest ? 'test_service_key' : '').refine(val => isTest || val.length > 0, 'SUPABASE_SERVICE_KEY is required'),
+
+  BASE_URL: z.string().default(isTest ? 'http://localhost:3000' : '').refine(val => isTest || z.string().url().safeParse(val).success, 'BASE_URL must be a valid URL'),
+  LOG_LEVEL: z.string().default('info'),
+});
+
+const parsed = envSchema.safeParse(process.env);
+
+if (!parsed.success) {
+  console.error('❌ Invalid environment variables:');
+  console.error(parsed.error.flatten().fieldErrors);
+  if (!isTest) {
+    process.exit(1);
+  }
+}
+
+const env = parsed.success
+  ? parsed.data
+  : envSchema.parse({
+      API_KEY: 'test_api_key',
+      SARVAM_API_KEY: 'test_sarvam_key',
+      GEMINI_API_KEY: 'test_gemini_key',
+      EXOTEL_SID: 'test_exotel_sid',
+      EXOTEL_TOKEN: 'test_exotel_token',
+      EXOTEL_CALLER_ID: '08012345678',
+      EXOTEL_APP_ID: 'test_app_id',
+      SUPABASE_URL: 'https://example.supabase.co',
+      SUPABASE_SERVICE_KEY: 'test_service_key',
+      BASE_URL: 'http://localhost:3000',
+    });
+
+export const config = {
+  port: env.PORT,
+  nodeEnv: env.NODE_ENV,
+  apiKey: env.API_KEY,
+  sarvamApiKey: env.SARVAM_API_KEY,
+  geminiApiKey: env.GEMINI_API_KEY,
+  exotelSid: env.EXOTEL_SID,
+  exotelToken: env.EXOTEL_TOKEN,
+  exotelSubdomain: env.EXOTEL_SUBDOMAIN,
+  exotelCallerId: env.EXOTEL_CALLER_ID,
+  exotelAppId: env.EXOTEL_APP_ID,
+  supabaseUrl: env.SUPABASE_URL,
+  supabaseServiceKey: env.SUPABASE_SERVICE_KEY,
+  baseUrl: env.BASE_URL,
+  logLevel: env.LOG_LEVEL,
+} as const;
+
+export type Config = typeof config;
+
+/**
+ * Masks a phone number, keeping first 3 and last 2 digits.
+ * Example: "9876543210" → "987*****10"
+ */
+export function maskPhone(phone: string): string {
+  const digits = phone.replace(/\D/g, '');
+  if (digits.length <= 5) return '*'.repeat(digits.length);
+  const prefix = digits.slice(0, 3);
+  const suffix = digits.slice(-2);
+  const masked = '*'.repeat(digits.length - 5);
+  return prefix + masked + suffix;
+}
