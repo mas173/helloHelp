@@ -6,6 +6,7 @@ import {
 } from '@google/generative-ai';
 import { config } from '../config';
 import { createCallLogger } from '../logger';
+import { detectLanguageFromTranscript } from './language';
 import { supabase } from '../db/client';
 import type { Scheme } from '../db/client';
 
@@ -70,12 +71,15 @@ const extractReminderFn = {
   },
 };
 
+/**
+ * Language of the model's reply. The shared transcript detector is
+ * used (Devanagari → hi, Hindi-family words → hinglish, else en);
+ * a reply with no detectable language defaults to Hindi, this
+ * assistant's first language.
+ */
 function detectLanguage(text: string): string {
-  const hindiChars = (text.match(/[\u0900-\u097F]/g) || []).length;
-  if (hindiChars > 3) return 'hi';
-  const hindiWords = text.match(/\b(kya|hai|hain|aur|mujhe|aap|yeh|woh|karo|batao|main|hoon)\b/gi) || [];
-  if (hindiWords.length >= 2) return 'hinglish';
-  return 'en';
+  const detected = detectLanguageFromTranscript(text);
+  return detected === 'unknown' ? 'hi' : detected;
 }
 
 async function callWithTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {

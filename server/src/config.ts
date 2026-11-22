@@ -20,6 +20,12 @@ const envSchema = z.object({
   SARVAM_TTS_MODEL: z.string().default('bulbul:v1'),
   GEMINI_MODEL: z.string().default('gemini-1.5-flash'),
 
+  // STT language sent when the caller's language is not known yet.
+  // 'hi-IN' is the default. 'auto' means "let Saaras detect" — only
+  // Saaras v4 supports it; on older models it falls back to 'hi-IN'
+  // (see resolveSttLanguageCode in pipeline/language.ts).
+  SARVAM_STT_LANGUAGE: z.string().default('hi-IN'),
+
   EXOTEL_SID: z.string().default(isTest ? 'test_exotel_sid' : '').refine(val => isTest || val.length > 0, 'EXOTEL_SID is required'),
   EXOTEL_TOKEN: z.string().default(isTest ? 'test_exotel_token' : '').refine(val => isTest || val.length > 0, 'EXOTEL_TOKEN is required'),
   EXOTEL_SUBDOMAIN: z.string().default('api.exotel.com'),
@@ -67,6 +73,7 @@ export const config = {
   sarvamSttModel: env.SARVAM_STT_MODEL,
   sarvamTtsModel: env.SARVAM_TTS_MODEL,
   geminiModel: env.GEMINI_MODEL,
+  sarvamSttLanguage: env.SARVAM_STT_LANGUAGE,
   exotelSid: env.EXOTEL_SID,
   exotelToken: env.EXOTEL_TOKEN,
   exotelSubdomain: env.EXOTEL_SUBDOMAIN,
