@@ -21,7 +21,13 @@ import {
   shouldEscalate,
 } from './clarification';
 import { istToUtc } from '../reminders/parser';
-import { generateResponse, searchSchemes } from '../pipeline/llm';
+import { generateResponse, searchSchemes, simplifyLastAnswer } from '../pipeline/llm';
+import {
+  getLastModelAnswer,
+  isEndRequest,
+  isRepeatRequest,
+  isSimplifyRequest,
+} from './intents';
 import { createCallLogger } from '../logger';
 import { supabase } from '../db/client';
 
@@ -38,9 +44,6 @@ const ERROR_MSG = 'Maaf kijiye, abhi dikkat hai. Thodi der baad call kijiye.';
 const LANGUAGE_ASK_PROMPT = 'Aap Hindi mein baat karna pasand karenge ya English mein?';
 const LANGUAGE_ACK_HI = 'Theek hai, main Hindi mein baat karunga.';
 const LANGUAGE_ACK_EN = 'Okay, I will speak in English.';
-
-const END_KEYWORDS = ['bas', 'band karo', 'bye', 'goodbye', 'alvida'];
-const REPEAT_KEYWORDS = ['repeat', 'dobara batao', 'dobara', 'phir se'];
 
 // IST offset
 const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
@@ -63,11 +66,6 @@ function getIstTimeString(): string {
 
 function splitIntoSentences(text: string): string[] {
   return text.split(/(?<=[।.!?])\s+/).filter(s => s.trim().length > 0);
-}
-
-function containsAnyWord(text: string, words: string[]): boolean {
-  const lower = text.toLowerCase();
-  return words.some(w => lower.includes(w));
 }
 
 // ─── Main handler ─────────────────────────────────────────────────────────────
@@ -329,7 +327,7 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
       }
 
       // 6. End keywords
-      if (containsAnyWord(transcript, END_KEYWORDS)) {
+      if (isEndRequest(transcript)) {
         await speakAndMaybeEnd(GOODBYE, true);
         processingUtterance = false;
         return;
@@ -367,12 +365,37 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
         log.info({ msg: 'Escalation answer unclear, treating turn as a new question' });
       }
 
+      // 7a. Simplify request — rephrase the last answer in at most 2
+      // very short sentences, in the caller's language. Checked
+      // before repeat: "dobara samjhao" means explain again simply.
+      const simplifySession = sessionManager.getSession(callId)!;
+      if (isSimplifyRequest(transcript)) {
+        const lastAnswer = getLastModelAnswer(simplifySession.history);
+        if (lastAnswer) {
+          const simplified = await simplifyLastAnswer(
+            lastAnswer,
+            simplifySession.language,
+            callId
+          );
+          const afterSimplify = sessionManager.getSession(callId)!;
+          sessionManager.updateSession(callId, {
+            history: [...afterSimplify.history, { role: 'model' as const, text: simplified }].slice(-6),
+          });
+          await speak(simplified);
+          sessionManager.updateSession(callId, { state: 'listening' });
+          processingUtterance = false;
+          return;
+        }
+        // No previous answer to simplify — fall through and let the
+        // normal flow answer the question.
+      }
+
       // 7. Repeat request
       const currentSession = sessionManager.getSession(callId)!;
-      if (containsAnyWord(transcript, REPEAT_KEYWORDS)) {
-        const lastModelTurn = [...currentSession.history].reverse().find(t => t.role === 'model');
-        if (lastModelTurn) {
-          await speak(lastModelTurn.text);
+      if (isRepeatRequest(transcript)) {
+        const lastAnswer = getLastModelAnswer(currentSession.history);
+        if (lastAnswer) {
+          await speak(lastAnswer);
         } else {
           await speak(GREETING);
         }
