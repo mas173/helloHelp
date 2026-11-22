@@ -133,6 +133,32 @@ export function resolveSttLanguageCode(
   return configured || 'hi-IN';
 }
 
+/**
+ * Resolves the session language for a call from one good turn.
+ * STT's reported language wins when it is known; the transcript
+ * heuristic is the fallback. The language counts as confirmed when
+ * STT reported it confidently (confidence >= 0.6) or the transcript
+ * was Devanagari Hindi — a signal too strong to doubt. Otherwise the
+ * language is stored but unconfirmed, so the caller may be asked once.
+ */
+export function resolveCallLanguage(
+  current: SessionLanguage,
+  sttLanguage: DetectedLanguage,
+  sttConfidence: number,
+  transcriptLanguage: DetectedLanguage
+): { language: SessionLanguage; confirmed: boolean } {
+  let language: SessionLanguage = current;
+  if (sttLanguage !== 'unknown') {
+    language = sttLanguage;
+  } else if (transcriptLanguage !== 'unknown') {
+    language = transcriptLanguage;
+  }
+  const confirmed =
+    (sttLanguage !== 'unknown' && sttConfidence >= 0.6) ||
+    transcriptLanguage === 'hi';
+  return { language, confirmed };
+}
+
 // ─── Uncertainty ────────────────────────────────────────────────────────────
 
 /**

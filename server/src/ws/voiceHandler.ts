@@ -3,6 +3,15 @@ import { IncomingMessage } from 'http';
 import { sessionManager } from './sessionManager';
 import { transcribeAudio } from '../pipeline/stt';
 import { synthesize, synthesizeStream } from '../pipeline/tts';
+import {
+  detectLanguageFromTranscript,
+  interpretLanguageAnswer,
+  isLanguageUncertain,
+  resolveCallLanguage,
+  resolveTtsLanguageCode,
+  type DetectedLanguage,
+  type SessionLanguage,
+} from '../pipeline/language';
 import { checkSafety } from '../pipeline/safety';
 import { istToUtc } from '../reminders/parser';
 import { generateResponse, searchSchemes } from '../pipeline/llm';
@@ -21,6 +30,9 @@ const LOW_CONF_PROMPT = 'Maaf kijiye, mujhe theek se sunai nahi diya. Dobara bol
 const LOW_CONF_PROMPT_2 = 'Thoda dheere aur phone paas rakhkar boliye.';
 const GOODBYE = 'Dhanyavaad, apna khayal rakhiye.';
 const ERROR_MSG = 'Maaf kijiye, abhi dikkat hai. Thodi der baad call kijiye.';
+const LANGUAGE_ASK_PROMPT = 'Aap Hindi mein baat karna pasand karenge ya English mein?';
+const LANGUAGE_ACK_HI = 'Theek hai, main Hindi mein baat karunga.';
+const LANGUAGE_ACK_EN = 'Okay, I will speak in English.';
 
 const END_KEYWORDS = ['bas', 'band karo', 'bye', 'goodbye', 'alvida'];
 const REPEAT_KEYWORDS = ['repeat', 'dobara batao', 'dobara', 'phir se'];
@@ -122,7 +134,8 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
     try {
       await synthesizeStream(
         sentences,
-        s.language === 'hi' ? 'hi-IN' : s.language === 'en' ? 'en-IN' : 'hi-IN',
+        // Hindi and Hinglish both use the hi-IN voice; English uses en-IN.
+        resolveTtsLanguageCode(s.language),
         (pcm: Buffer) => {
           if (bargeIn) return; // abort on barge-in
           sendPcm(pcm);
@@ -194,10 +207,15 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
         return;
       }
 
-      // 2. Transcribe
+      // 2. Transcribe — pass the caller's known language as a hint so
+      // STT does not have to re-detect it every turn.
       let sttResult;
       try {
-        sttResult = await transcribeAudio(utterancePcm, callId);
+        sttResult = await transcribeAudio(
+          utterancePcm,
+          callId,
+          s.language as SessionLanguage
+        );
       } catch {
         await speak(ERROR_MSG);
         sessionManager.updateSession(callId, { state: 'listening' });
@@ -240,6 +258,64 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
 
       // 5. Reset retry count on good transcript
       sessionManager.updateSession(callId, { retryCount: 0 });
+
+      // 5b. Language memory — STT is the primary source, every good turn.
+      const sttLanguage = sttResult.language as DetectedLanguage;
+      const transcriptLanguage = detectLanguageFromTranscript(transcript);
+      const langSession = sessionManager.getSession(callId)!;
+
+      // Answering the language question asked on an earlier turn.
+      if (langSession.languageAsked && !langSession.languageConfirmed) {
+        const chosen = interpretLanguageAnswer(transcript);
+        if (chosen) {
+          sessionManager.updateSession(callId, {
+            language: chosen,
+            languageConfirmed: true,
+          });
+          log.info({ msg: 'Language chosen by caller', language: chosen });
+          await speak(chosen === 'en' ? LANGUAGE_ACK_EN : LANGUAGE_ACK_HI);
+          sessionManager.updateSession(callId, { state: 'listening' });
+          processingUtterance = false;
+          return;
+        }
+        // Answer did not name a language — keep the best guess and
+        // never ask again, instead of looping the question.
+        const bestGuess = resolveCallLanguage(
+          langSession.language as SessionLanguage,
+          sttLanguage,
+          sttResult.confidence,
+          transcriptLanguage
+        );
+        sessionManager.updateSession(callId, {
+          language: bestGuess.language,
+          languageConfirmed: true,
+        });
+        log.info({ msg: 'Language answer unclear, keeping best guess', language: bestGuess.language });
+      } else if (
+        isLanguageUncertain(sttResult.confidence, sttLanguage, transcriptLanguage) &&
+        !langSession.languageAsked &&
+        !langSession.languageConfirmed
+      ) {
+        // Uncertain language — ask once, politely, and remember the
+        // answer next turn. This turn's content is set aside.
+        sessionManager.updateSession(callId, { languageAsked: true });
+        log.info({ msg: 'Language uncertain, asking caller once', sttLanguage, transcriptLanguage });
+        await speak(LANGUAGE_ASK_PROMPT);
+        sessionManager.updateSession(callId, { state: 'listening' });
+        processingUtterance = false;
+        return;
+      } else {
+        const resolved = resolveCallLanguage(
+          langSession.language as SessionLanguage,
+          sttLanguage,
+          sttResult.confidence,
+          transcriptLanguage
+        );
+        sessionManager.updateSession(callId, {
+          language: resolved.language,
+          languageConfirmed: resolved.confirmed,
+        });
+      }
 
       // 6. End keywords
       if (containsAnyWord(transcript, END_KEYWORDS)) {
@@ -293,7 +369,9 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
         return;
       }
 
-      // 12. Update language & history
+      // 12. Update history. The session language is NOT overwritten
+      // here — it comes from STT on every good turn (step 5b), not
+      // from the language of the model's reply.
       const finalSession = sessionManager.getSession(callId)!;
       const updatedHistory = [
         ...finalSession.history,
@@ -301,7 +379,6 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
       ];
       sessionManager.updateSession(callId, {
         history: updatedHistory.slice(-6),
-        language: llmResponse.language,
       });
 
       // 13. Handle medicine disclaimer — append if needed

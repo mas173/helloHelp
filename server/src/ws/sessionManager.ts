@@ -16,6 +16,10 @@ export interface SessionState {
   silencePromptCount: number;
   userId?: string;
   language: string;
+  /** True once the caller's language has been established confidently. */
+  languageConfirmed: boolean;
+  /** True once the "Hindi ya English?" question has been asked. Asked at most once per call. */
+  languageAsked: boolean;
   startedAt: Date;
   safetyFlag?: string;
   currentTtsPcmChunks: Buffer[];
@@ -37,6 +41,8 @@ class SessionManager {
       retryCount: 0,
       silencePromptCount: 0,
       language: 'hi',
+      languageConfirmed: false,
+      languageAsked: false,
       startedAt: new Date(),
       currentTtsPcmChunks: [],
       isSpeaking: false,

@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest'
 import {
   detectLanguageFromTranscript,
   normalizeSttLanguage,
+  resolveCallLanguage,
   resolveTtsLanguageCode,
   resolveSttLanguageCode,
   isLanguageUncertain,
@@ -79,6 +80,26 @@ describe('resolveSttLanguageCode', () => {
   })
   it('passes auto through on Saaras v4', () => {
     expect(resolveSttLanguageCode('auto', 'saaras:v4')).toBe('auto')
+  })
+})
+
+describe('resolveCallLanguage', () => {
+  it('prefers the STT language when known', () => {
+    expect(resolveCallLanguage('hi', 'en', 0.9, 'en')).toEqual({ language: 'en', confirmed: true })
+    expect(resolveCallLanguage('en', 'hi', 0.9, 'hinglish')).toEqual({ language: 'hi', confirmed: true })
+  })
+  it('falls back to the transcript language when STT reports none', () => {
+    expect(resolveCallLanguage('hi', 'unknown', 0.9, 'en')).toEqual({ language: 'en', confirmed: false })
+    expect(resolveCallLanguage('hi', 'unknown', 0.9, 'hinglish')).toEqual({ language: 'hinglish', confirmed: false })
+  })
+  it('keeps the current language when nothing is known', () => {
+    expect(resolveCallLanguage('hi', 'unknown', 0.9, 'unknown')).toEqual({ language: 'hi', confirmed: false })
+  })
+  it('counts Devanagari Hindi as confirmed even without STT', () => {
+    expect(resolveCallLanguage('hi', 'unknown', 0.5, 'hi')).toEqual({ language: 'hi', confirmed: true })
+  })
+  it('does not count a low-confidence STT result as confirmed', () => {
+    expect(resolveCallLanguage('hi', 'en', 0.5, 'en')).toEqual({ language: 'en', confirmed: false })
   })
 })
 
