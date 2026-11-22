@@ -15,7 +15,7 @@ async function doSynthesize(text: string, language: string): Promise<Buffer> {
       inputs: [text],
       target_language_code: language || 'hi-IN',
       speaker: 'meera',
-      model: 'bulbul:v1',
+      model: config.sarvamTtsModel,
       sample_rate: 8000,
       enable_preprocessing: true,
     }),

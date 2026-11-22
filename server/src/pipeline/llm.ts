@@ -91,7 +91,7 @@ async function doGenerate(
   schemeContext?: string
 ): Promise<LlmResponse> {
   const model = genAI.getGenerativeModel({
-    model: 'gemini-1.5-flash',
+    model: config.geminiModel,
     systemInstruction: SYSTEM_PROMPT,
     tools: [{ functionDeclarations: [extractReminderFn] }],
     safetySettings: [

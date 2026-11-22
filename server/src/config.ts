@@ -13,6 +13,13 @@ const envSchema = z.object({
   SARVAM_API_KEY: z.string().default(isTest ? 'test_sarvam_key' : '').refine(val => isTest || val.length > 0, 'SARVAM_API_KEY is required'),
   GEMINI_API_KEY: z.string().default(isTest ? 'test_gemini_key' : '').refine(val => isTest || val.length > 0, 'GEMINI_API_KEY is required'),
 
+  // Model names — env-configurable, defaults are the currently used
+  // models. Do not change a default without verifying the new model
+  // against the provider docs first (see docs/phase-0-verification.md).
+  SARVAM_STT_MODEL: z.string().default('saaras:v2'),
+  SARVAM_TTS_MODEL: z.string().default('bulbul:v1'),
+  GEMINI_MODEL: z.string().default('gemini-1.5-flash'),
+
   EXOTEL_SID: z.string().default(isTest ? 'test_exotel_sid' : '').refine(val => isTest || val.length > 0, 'EXOTEL_SID is required'),
   EXOTEL_TOKEN: z.string().default(isTest ? 'test_exotel_token' : '').refine(val => isTest || val.length > 0, 'EXOTEL_TOKEN is required'),
   EXOTEL_SUBDOMAIN: z.string().default('api.exotel.com'),
@@ -57,6 +64,9 @@ export const config = {
   apiKey: env.API_KEY,
   sarvamApiKey: env.SARVAM_API_KEY,
   geminiApiKey: env.GEMINI_API_KEY,
+  sarvamSttModel: env.SARVAM_STT_MODEL,
+  sarvamTtsModel: env.SARVAM_TTS_MODEL,
+  geminiModel: env.GEMINI_MODEL,
   exotelSid: env.EXOTEL_SID,
   exotelToken: env.EXOTEL_TOKEN,
   exotelSubdomain: env.EXOTEL_SUBDOMAIN,
