@@ -18,6 +18,17 @@ describe('IST to UTC conversion', () => {
     expect(result.getUTCHours()).toBe(4)
     expect(result.getUTCMinutes()).toBe(0)
   })
+  it('converts 8:00 PM IST to 14:30 UTC (voice handler path)', () => {
+    // The voice handler stores istToUtc(timeIst).toISOString() in
+    // remind_at_utc; 20:00 IST = 14:30 UTC the same day.
+    const result = istToUtc('8:00 PM')
+    expect(result.getUTCHours()).toBe(14)
+    expect(result.getUTCMinutes()).toBe(30)
+  })
+  it('rejects an invalid time format instead of storing it', () => {
+    expect(() => istToUtc('not a time')).toThrow()
+    expect(() => istToUtc('')).toThrow()
+  })
 })
 
 describe('Affirmative detection', () => {
