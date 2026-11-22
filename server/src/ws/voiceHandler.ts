@@ -4,6 +4,7 @@ import { sessionManager } from './sessionManager';
 import { transcribeAudio } from '../pipeline/stt';
 import { synthesize, synthesizeStream } from '../pipeline/tts';
 import { checkSafety } from '../pipeline/safety';
+import { istToUtc } from '../reminders/parser';
 import { generateResponse, searchSchemes } from '../pipeline/llm';
 import { createCallLogger } from '../logger';
 import { supabase } from '../db/client';
@@ -315,18 +316,34 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
         const { task, timeIst, repeat } = llmResponse.reminderExtracted;
         log.info({ msg: 'Reminder extracted', task, timeIst, repeat });
         const finalS = sessionManager.getSession(callId)!;
+
+        // Convert the extracted IST time to a UTC ISO string before
+        // storing. Previously the raw IST string was stored in
+        // remind_at_utc, so reminders fired 5h30m early.
+        let remindAtUtc: string | null = null;
         try {
-          await supabase.from('reminders').insert({
-            phone_masked: finalS.phoneMasked,
-            phone_raw: finalS.phoneRaw,
-            task,
-            remind_at_utc: timeIst, // caller should convert HH:MM IST → UTC
-            repeat,
-            status: 'pending',
-            attempts: 0,
-          });
-        } catch (dbErr) {
-          log.error({ msg: 'Failed to save reminder', err: dbErr });
+          if (!task || !timeIst) {
+            throw new Error('Reminder extraction missing task or time');
+          }
+          remindAtUtc = istToUtc(timeIst).toISOString();
+        } catch (convErr) {
+          log.error({ msg: 'Invalid reminder time, not saving reminder', task, timeIst, err: convErr });
+        }
+
+        if (remindAtUtc) {
+          try {
+            await supabase.from('reminders').insert({
+              phone_masked: finalS.phoneMasked,
+              phone_raw: finalS.phoneRaw,
+              task,
+              remind_at_utc: remindAtUtc,
+              repeat,
+              status: 'pending',
+              attempts: 0,
+            });
+          } catch (dbErr) {
+            log.error({ msg: 'Failed to save reminder', err: dbErr });
+          }
         }
       }
 

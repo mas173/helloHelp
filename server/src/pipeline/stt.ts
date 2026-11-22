@@ -31,7 +31,7 @@ async function doTranscribe(wavBuffer: Buffer, callId: string): Promise<SttResul
   const formData = new FormData();
   const blob = new Blob([wavBuffer], { type: 'audio/wav' });
   formData.append('file', blob, `${callId}.wav`);
-  formData.append('model', 'saaras:v2');
+  formData.append('model', config.sarvamSttModel);
   formData.append('language_code', 'hi-IN');
 
   const response = await fetch('https://api.sarvam.ai/speech-to-text', {

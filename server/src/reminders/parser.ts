@@ -111,7 +111,7 @@ export async function extractReminder(
   callId: string
 ): Promise<ReminderExtraction | null> {
   const model = genAI.getGenerativeModel({
-    model: 'gemini-1.5-flash',
+    model: config.geminiModel,
     tools: [{ functionDeclarations: [extractReminderFunctionSpec] }],
     toolConfig: { functionCallingConfig: { mode: 'AUTO' as any } },
   });

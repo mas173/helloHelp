@@ -11,6 +11,7 @@ import { apiKeyMiddleware } from './middleware/apiKey';
 import healthRouter from './routes/health';
 import apiRouter from './routes/api';
 import exotelRouter from './routes/exotelCallback';
+import { handleVoiceConnection } from './ws/voiceHandler';
 
 // ─── App Setup ────────────────────────────────────────────────────────────────
 
@@ -41,21 +42,8 @@ const server = http.createServer(app);
 // WebSocket server on /ws/voice
 const wss = new WebSocketServer({ server, path: '/ws/voice' });
 
-// Import voiceHandler lazily (Phase 2 will fill this in)
-let voiceHandler: ((ws: WebSocket, req: http.IncomingMessage) => void) | null = null;
-try {
-  // eslint-disable-next-line @typescript-eslint/no-var-requires
-  voiceHandler = require('./ws/voiceHandler').default;
-} catch {
-  logger.warn('ws/voiceHandler not found — WebSocket voice sessions will be rejected until Phase 2');
-}
-
 wss.on('connection', (ws: WebSocket, req: http.IncomingMessage) => {
-  if (voiceHandler) {
-    voiceHandler(ws, req);
-  } else {
-    ws.close(1011, 'Voice handler not yet implemented');
-  }
+  handleVoiceConnection(ws, req);
 });
 
 // WebSocket heartbeat — ping every 30s, close if pong not received
