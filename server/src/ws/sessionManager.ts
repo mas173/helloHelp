@@ -20,6 +20,8 @@ export interface SessionState {
   languageConfirmed: boolean;
   /** True once the "Hindi ya English?" question has been asked. Asked at most once per call. */
   languageAsked: boolean;
+  /** True while the caller is being offered human help after repeated misunderstandings. */
+  escalationOffered: boolean;
   startedAt: Date;
   safetyFlag?: string;
   currentTtsPcmChunks: Buffer[];
@@ -43,6 +45,7 @@ class SessionManager {
       language: 'hi',
       languageConfirmed: false,
       languageAsked: false,
+      escalationOffered: false,
       startedAt: new Date(),
       currentTtsPcmChunks: [],
       isSpeaking: false,

@@ -13,6 +13,13 @@ import {
   type SessionLanguage,
 } from '../pipeline/language';
 import { checkSafety } from '../pipeline/safety';
+import {
+  ESCALATION_DECLINED_MESSAGE,
+  NO_CONTACT_MESSAGE,
+  getClarificationPrompt,
+  interpretEscalationAnswer,
+  shouldEscalate,
+} from './clarification';
 import { istToUtc } from '../reminders/parser';
 import { generateResponse, searchSchemes } from '../pipeline/llm';
 import { createCallLogger } from '../logger';
@@ -26,8 +33,6 @@ const ABSOLUTE_SILENCE_MS = 8000;
 
 const GREETING = 'Namaste! Main HelloHelp hoon, ek AI sahayak. Aap kya poochna chahte hain?';
 const SILENCE_PROMPT = 'Kya aap wahan hain? Aap boliye.';
-const LOW_CONF_PROMPT = 'Maaf kijiye, mujhe theek se sunai nahi diya. Dobara boliye?';
-const LOW_CONF_PROMPT_2 = 'Thoda dheere aur phone paas rakhkar boliye.';
 const GOODBYE = 'Dhanyavaad, apna khayal rakhiye.';
 const ERROR_MSG = 'Maaf kijiye, abhi dikkat hai. Thodi der baad call kijiye.';
 const LANGUAGE_ASK_PROMPT = 'Aap Hindi mein baat karna pasand karenge ya English mein?';
@@ -244,13 +249,19 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
         }
       }
 
-      // 4. Low confidence check
+      // 4. Low confidence check — up to 3 attempts, escalating help.
+      // Attempt 3 offers human help instead of another repeat prompt.
       if (sttResult.lowConfidence || !transcript) {
         const currentSession = sessionManager.getSession(callId)!;
         const retries = currentSession.retryCount + 1;
         sessionManager.updateSession(callId, { retryCount: retries });
-        const prompt = retries >= 2 ? LOW_CONF_PROMPT_2 : LOW_CONF_PROMPT;
-        await speak(prompt);
+        if (shouldEscalate(retries)) {
+          log.warn({ msg: 'Clarification escalated to human-help offer', retries });
+          sessionManager.updateSession(callId, { escalationOffered: true });
+          await speak(getClarificationPrompt(retries) ?? '');
+        } else {
+          await speak(getClarificationPrompt(retries) ?? '');
+        }
         sessionManager.updateSession(callId, { state: 'listening' });
         processingUtterance = false;
         return;
@@ -322,6 +333,38 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
         await speakAndMaybeEnd(GOODBYE, true);
         processingUtterance = false;
         return;
+      }
+
+      // 6b. Answer to the human-help offer (after 3 failed attempts).
+      const escSession = sessionManager.getSession(callId)!;
+      if (escSession.escalationOffered) {
+        const answer = interpretEscalationAnswer(transcript);
+        if (answer === 'accept') {
+          // No trusted contacts are configured yet (Phase 3). Say so
+          // honestly and end politely — never invent a contact.
+          log.warn({ msg: 'Human help accepted, but no contact configured' });
+          sessionManager.updateSession(callId, { escalationOffered: false });
+          await speak(NO_CONTACT_MESSAGE);
+          await speakAndMaybeEnd(GOODBYE, true);
+          processingUtterance = false;
+          return;
+        }
+        if (answer === 'decline') {
+          sessionManager.updateSession(callId, {
+            escalationOffered: false,
+            retryCount: 0,
+          });
+          await speak(ESCALATION_DECLINED_MESSAGE);
+          sessionManager.updateSession(callId, { state: 'listening' });
+          processingUtterance = false;
+          return;
+        }
+        // Unclear answer — treat this turn as a fresh question.
+        sessionManager.updateSession(callId, {
+          escalationOffered: false,
+          retryCount: 0,
+        });
+        log.info({ msg: 'Escalation answer unclear, treating turn as a new question' });
       }
 
       // 7. Repeat request
