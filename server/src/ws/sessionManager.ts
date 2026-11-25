@@ -3,7 +3,10 @@ import type { ReminderExtraction, Turn } from '../pipeline/llm';
 
 // ─── State types ─────────────────────────────────────────────────────────────
 
-export type SessionStatus = 'greeting' | 'listening' | 'thinking' | 'speaking' | 'ended';
+export type SessionStatus = 'greeting' | 'listening' | 'thinking' | 'speaking' | 'transferring' | 'ended';
+
+/** Why human help was offered: 3 failed understandings, or an emergency. */
+export type EscalationReason = 'clarification' | 'emergency' | null;
 
 export interface SessionState {
   callId: string;
@@ -22,6 +25,8 @@ export interface SessionState {
   languageAsked: boolean;
   /** True while the caller is being offered human help after repeated misunderstandings. */
   escalationOffered: boolean;
+  /** Why the offer was made — 'emergency' offers end the AI chat if declined or unclear. */
+  escalationReason: EscalationReason;
   /**
    * A reminder extracted by the LLM, waiting for the caller's yes/no.
    * It is saved only on confirmation — never directly on extraction.
@@ -51,6 +56,7 @@ class SessionManager {
       languageConfirmed: false,
       languageAsked: false,
       escalationOffered: false,
+      escalationReason: null,
       pendingReminder: null,
       startedAt: new Date(),
       currentTtsPcmChunks: [],
