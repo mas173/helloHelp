@@ -10,7 +10,9 @@ import { createRateLimiter } from './middleware/rateLimiter';
 import { apiKeyMiddleware } from './middleware/apiKey';
 import healthRouter from './routes/health';
 import apiRouter from './routes/api';
+import voiceRouter from './routes/voice';
 import exotelRouter from './routes/exotelCallback';
+import exotelBotRouter from './routes/exotelBot';
 import { handleVoiceConnection } from './ws/voiceHandler';
 
 // ─── App Setup ────────────────────────────────────────────────────────────────
@@ -28,7 +30,11 @@ app.use(createRateLimiter());
 
 app.use('/health', healthRouter);
 app.use('/api', apiKeyMiddleware, apiRouter);
+app.use('/api', apiKeyMiddleware, voiceRouter);
 app.use('/exotel', exotelRouter);
+// Exotel bot endpoint: GET /bots/hellohelp/<token> — no API key, Exotel
+// calls it directly. It replies with the wss:// URL for this call.
+app.use('/bots', exotelBotRouter);
 
 // 404 fallback
 app.use((_req, res) => {
@@ -39,10 +45,17 @@ app.use((_req, res) => {
 
 const server = http.createServer(app);
 
-// WebSocket server on /ws/voice
-const wss = new WebSocketServer({ server, path: '/ws/voice' });
+// WebSocket server on /ws/voice and /ws/voice/<token> (Exotel).
+// No `path` filter here: the token lives in the path, so the
+// connection handler checks the pathname itself.
+const wss = new WebSocketServer({ server });
 
 wss.on('connection', (ws: WebSocket, req: http.IncomingMessage) => {
+  const pathname = new URL(req.url ?? '/', `http://${req.headers.host}`).pathname;
+  if (pathname !== '/ws/voice' && !pathname.startsWith('/ws/voice/')) {
+    ws.close(1008, 'Unknown WebSocket path');
+    return;
+  }
   handleVoiceConnection(ws, req);
 });
 
