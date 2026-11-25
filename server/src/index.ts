@@ -11,6 +11,7 @@ import { apiKeyMiddleware } from './middleware/apiKey';
 import healthRouter from './routes/health';
 import apiRouter from './routes/api';
 import voiceRouter from './routes/voice';
+import contactsRouter from './routes/contacts';
 import exotelRouter from './routes/exotelCallback';
 import exotelBotRouter from './routes/exotelBot';
 import { handleVoiceConnection } from './ws/voiceHandler';
@@ -31,6 +32,7 @@ app.use(createRateLimiter());
 app.use('/health', healthRouter);
 app.use('/api', apiKeyMiddleware, apiRouter);
 app.use('/api', apiKeyMiddleware, voiceRouter);
+app.use('/api', apiKeyMiddleware, contactsRouter);
 app.use('/exotel', exotelRouter);
 // Exotel bot endpoint: GET /bots/hellohelp/<token> — no API key, Exotel
 // calls it directly. It replies with the wss:// URL for this call.

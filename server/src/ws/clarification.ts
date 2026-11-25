@@ -27,6 +27,24 @@ export const NO_CONTACT_MESSAGE =
   'Maaf kijiye, abhi kisi parivar wale ka number set nahi hai. Aap thodi der baad phir call kijiye.';
 export const ESCALATION_DECLINED_MESSAGE =
   'Koi baat nahi, aap aaraam se boliye. Main sun raha hoon.';
+// After the 112 advice, an emergency also gets the human-help
+// offer — but the AI chat does not resume after it (see
+// voiceHandler: a decline or an unclear answer ends the call).
+export const EMERGENCY_OFFER_PROMPT =
+  'Kya main kisi parivar wale ko jod dun? Haan ya na boliye.';
+export const TRANSFER_CONNECTING_HI =
+  'Theek hai, main aapko madad ke liye jod raha hoon. Line par rahiye.';
+export const TRANSFER_CONNECTING_EN =
+  'Okay, connecting you to help now. Please stay on the line.';
+export function transferConnectingMessage(language: string): string {
+  return language === 'en' ? TRANSFER_CONNECTING_EN : TRANSFER_CONNECTING_HI;
+}
+export function contactCalledMessage(name: string, language: string): string {
+  if (language === 'en') {
+    return `Okay, I have called ${name}. They will call you back soon.`;
+  }
+  return `Theek hai, maine ${name} ko call kar diya hai. Woh aapko jald call karenge.`;
+}
 
 /**
  * Prompt for a clarification attempt (1-based). Attempts 1–2 are

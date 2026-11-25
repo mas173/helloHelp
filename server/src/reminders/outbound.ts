@@ -1,6 +1,7 @@
 import { Request, Response } from 'express';
 import { config } from '../config';
 import { supabase, Reminder } from '../db/client';
+import type { ContactRow } from '../db/contacts';
 import logger from '../logger';
 
 const outboundLog = logger.child({ component: 'exotel-outbound' });
@@ -47,6 +48,63 @@ export async function makeOutboundCall(reminder: Reminder): Promise<void> {
     );
     throw err;
   }
+}
+
+// ─── Escalation Call ──────────────────────────────────────────────────────────
+
+/**
+ * Calls a trusted contact when the elderly caller asked for human
+ * help and no Exotel agent transfer was available. The contact
+ * hears a generic message (no names, numbers or call details) and
+ * is asked to call the caller back. Returns the Exotel call SID.
+ * Throws on failure — the caller in voiceHandler falls back to
+ * the honest no-contact message.
+ */
+export async function makeEscalationCall(contact: ContactRow): Promise<string> {
+  const url = `https://${config.exotelSid}:${config.exotelToken}@${config.exotelSubdomain}/v1/Accounts/${config.exotelSid}/Calls/connect`;
+
+  const params = new URLSearchParams({
+    From: config.exotelCallerId,
+    To: contact.phone_raw,
+    CallerId: config.exotelCallerId,
+    Url: `${config.baseUrl}/exotel/escalation-flow`,
+    StatusCallback: `${config.baseUrl}/exotel/outbound-callback`,
+    StatusCallbackContentType: 'application/json',
+  });
+
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: params.toString(),
+    signal: AbortSignal.timeout(10_000),
+  });
+
+  if (!response.ok) {
+    throw new Error(`Exotel HTTP ${response.status}: ${response.statusText}`);
+  }
+
+  const data = (await response.json()) as { Call?: { Sid?: string }; Sid?: string };
+  const callSid = data?.Call?.Sid ?? data?.Sid ?? 'unknown';
+  outboundLog.info(
+    { contactId: contact.id, callSid },
+    'Escalation call to trusted contact initiated'
+  );
+  return callSid;
+}
+
+/**
+ * GET /exotel/escalation-flow
+ * TwiML for the trusted contact's phone: a generic request to call
+ * the elderly caller back. No names, numbers or call details are
+ * spoken — the contact already knows who the caller is.
+ */
+export function escalationFlowHandler(_req: Request, res: Response): void {
+  const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<Response>
+  <Say>Namaste, HelloHelp se call hai. Aapke parivar wale ko madad chahiye. Kripya unhe turant call kijiye. Dhanyavaad.</Say>
+</Response>`;
+  res.setHeader('Content-Type', 'application/xml');
+  res.status(200).send(xml);
 }
 
 // ─── Reminder Message ─────────────────────────────────────────────────────────

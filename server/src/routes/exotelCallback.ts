@@ -1,11 +1,20 @@
 import { Router, Request, Response } from 'express';
 import { supabase } from '../db/client';
 import { handleReminderRetry } from '../reminders/scheduler';
+import { escalationFlowHandler, reminderFlowHandler } from '../reminders/outbound';
 import logger from '../logger';
 
 const callbackLog = logger.child({ component: 'exotel-callback' });
 
 const router = Router();
+
+// GET /exotel/reminder-flow/:reminderId — TwiML for outbound
+// reminder calls. (Previously defined but never mounted, so
+// Exotel's fetch of this URL 404'd — fixed in Phase 3.)
+router.get('/reminder-flow/:reminderId', reminderFlowHandler);
+
+// GET /exotel/escalation-flow — TwiML for trusted-contact calls.
+router.get('/escalation-flow', escalationFlowHandler);
 
 /**
  * POST /exotel/outbound-callback

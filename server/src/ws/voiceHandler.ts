@@ -14,12 +14,23 @@ import {
 } from '../pipeline/language';
 import { checkSafety } from '../pipeline/safety';
 import {
+  EMERGENCY_OFFER_PROMPT,
   ESCALATION_DECLINED_MESSAGE,
   NO_CONTACT_MESSAGE,
+  contactCalledMessage,
   getClarificationPrompt,
   interpretEscalationAnswer,
   shouldEscalate,
+  transferConnectingMessage,
 } from './clarification';
+import { getTopTrustedContact } from '../db/contacts';
+import { makeEscalationCall } from '../reminders/outbound';
+import {
+  buildTransferPayload,
+  requestTransfer,
+  sendSessionEnd,
+  type TransferIntent,
+} from './exotelTransfer';
 import { confirmReminder, formatReminderConfirmation, istToUtc } from '../reminders/parser';
 import { generateResponse, searchSchemes, simplifyLastAnswer, type ReminderExtraction } from '../pipeline/llm';
 import {
@@ -40,6 +51,7 @@ import {
   type ExotelInbound,
 } from './exotelProtocol';
 import { consumeExotelToken } from './exotelTokens';
+import { parseCallSetupResponse } from './exotelTransfer';
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
@@ -111,10 +123,22 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
   let streamSid: string | null = null;
   let exotelStarted = false;
   let callSetupUrl: string | null = null;
-  // Transfer / session-end URLs from call_setup_url (Phase 3 uses
-  // these to hand the caller to an agent; Phase 1 only stores them).
+  // Transfer / session-end URLs from call_setup_url (Phase 3).
   let transferUrl: string | null = null;
   let transferToken: string | null = null;
+  let sessionEndUrl: string | null = null;
+  let sessionEndToken: string | null = null;
+  let transferRequested = false;
+  let sessionEndSent = false;
+
+  /** Best-effort session_end, once per call, never delaying hang-up. */
+  function sendSessionEndBestEffort(): void {
+    if (sessionEndSent || !sessionEndUrl || !sessionEndToken) return;
+    sessionEndSent = true;
+    sendSessionEnd(sessionEndUrl, sessionEndToken, callId)
+      .then((ok) => log.info({ msg: 'session_end sent', ok }))
+      .catch((err) => log.warn({ msg: 'session_end failed', err }));
+  }
 
   if (!exotelMode) {
     const session = sessionManager.createSession(callId, phoneRaw);
@@ -194,9 +218,11 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
 
   /**
    * Best-effort call to start.custom_parameters.call_setup_url.
-   * POST {} returns the transfer URL + token for this call (valid
-   * 6 hours). A failure here must not fail the call — transfer is
-   * Phase 3; greeting and answering work without it.
+   * POST {} returns the transfer URL + token and the session_end
+   * URL + token for this call (valid 6 hours). A failure here
+   * must not fail the call — greeting and answering work
+   * without transfer, and escalation falls back to an outbound
+   * call to a trusted contact (Phase 3).
    */
   async function fetchCallSetup(url: string): Promise<void> {
     try {
@@ -210,13 +236,16 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
         log.warn({ msg: 'call_setup_url failed, continuing without transfer', status: res.status });
         return;
       }
-      const data = (await res.json()) as {
-        response?: { data?: { webhook_config?: { pre_agent_transfer?: { url?: string; auth?: { config?: { token?: string } } } } } };
-      };
-      const transfer = data?.response?.data?.webhook_config?.pre_agent_transfer;
-      if (transfer?.url) transferUrl = transfer.url;
-      if (transfer?.auth?.config?.token) transferToken = transfer.auth.config.token;
-      log.info({ msg: 'call_setup_url done', hasTransferUrl: Boolean(transferUrl) });
+      const cfg = parseCallSetupResponse(await res.json());
+      transferUrl = cfg.transferUrl;
+      transferToken = cfg.transferToken;
+      sessionEndUrl = cfg.sessionEndUrl;
+      sessionEndToken = cfg.sessionEndToken;
+      log.info({
+        msg: 'call_setup_url done',
+        hasTransferUrl: Boolean(transferUrl),
+        hasSessionEndUrl: Boolean(sessionEndUrl),
+      });
     } catch (err) {
       log.warn({ msg: 'call_setup_url error, continuing without transfer', err });
     }
@@ -297,6 +326,57 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
       sessionManager.updateSession(callId, { state: 'ended' });
       ws.close();
     }
+  }
+
+  /**
+   * Escalate to a human, in priority order (Phase 3):
+   *  1. Exotel agent transfer — POST the transfer URL with
+   *     intent/language/summary. On success the WebSocket stays
+   *     open and Exotel sends `stop` when the agent joins.
+   *  2. Outbound call to the top trusted contact (consent=true,
+   *     lowest priority) — the contact is asked to call back.
+   *  3. Nothing available — the caller is told so honestly.
+   * Returns what happened; the caller decides what to say next.
+   * Never invents a contact or an agent, and never calls the
+   * transfer API twice for one call.
+   */
+  async function attemptEscalation(
+    intent: TransferIntent
+  ): Promise<'transferred' | 'contact-called' | 'none'> {
+    const s = sessionManager.getSession(callId);
+    if (!s) return 'none';
+    const summary =
+      [...s.history].reverse().find((t) => t.role === 'user')?.text ??
+      'Caller needs help.';
+
+    if (!transferRequested && transferUrl && transferToken) {
+      transferRequested = true;
+      await speak(transferConnectingMessage(s.language));
+      const result = await requestTransfer(
+        transferUrl,
+        transferToken,
+        buildTransferPayload(intent, s.language, summary)
+      );
+      if (result.ok) {
+        log.info({ msg: 'Transfer accepted, waiting for stop', intent });
+        sessionManager.updateSession(callId, { state: 'transferring' });
+        return 'transferred';
+      }
+      log.warn({ msg: 'Transfer failed, falling back to trusted contact', reason: result.reason });
+    }
+
+    const contact = await getTopTrustedContact(s.phoneMasked);
+    if (contact) {
+      try {
+        await makeEscalationCall(contact);
+        log.info({ msg: 'Escalation call to trusted contact placed', contactId: contact.id });
+        await speak(contactCalledMessage(contact.name, s.language));
+        return 'contact-called';
+      } catch (err) {
+        log.warn({ msg: 'Escalation call to trusted contact failed', err });
+      }
+    }
+    return 'none';
   }
 
   async function saveCallToDb(): Promise<void> {
@@ -406,9 +486,18 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
       if (transcript) {
         const safety = checkSafety(transcript);
         if (safety.action === 'emergency') {
+          // Emergency: give the 112 advice, then offer human help
+          // once. The AI chat does NOT resume after this offer —
+          // a decline or an unclear answer ends the call (step 6b).
           log.warn({ msg: 'Emergency safety triggered', transcript });
-          sessionManager.updateSession(callId, { safetyFlag: 'emergency' });
-          await speakAndMaybeEnd(safety.response ?? GOODBYE, true);
+          sessionManager.updateSession(callId, {
+            safetyFlag: 'emergency',
+            escalationOffered: true,
+            escalationReason: 'emergency',
+          });
+          await speak(safety.response ?? GOODBYE);
+          await speak(EMERGENCY_OFFER_PROMPT);
+          sessionManager.updateSession(callId, { state: 'listening' });
           processingUtterance = false;
           return;
         }
@@ -429,7 +518,10 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
         sessionManager.updateSession(callId, { retryCount: retries });
         if (shouldEscalate(retries)) {
           log.warn({ msg: 'Clarification escalated to human-help offer', retries });
-          sessionManager.updateSession(callId, { escalationOffered: true });
+          sessionManager.updateSession(callId, {
+            escalationOffered: true,
+            escalationReason: 'clarification',
+          });
           await speak(getClarificationPrompt(retries) ?? '');
         } else {
           await speak(getClarificationPrompt(retries) ?? '');
@@ -507,15 +599,34 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
         return;
       }
 
-      // 6b. Answer to the human-help offer (after 3 failed attempts).
+      // 6b. Answer to the human-help offer (after 3 failed attempts,
+      // or after an emergency). Phase 3: an accept escalates for
+      // real — Exotel transfer first, then a call to the top
+      // trusted contact, then the honest no-contact message.
       const escSession = sessionManager.getSession(callId)!;
       if (escSession.escalationOffered) {
         const answer = interpretEscalationAnswer(transcript);
+        const reason = escSession.escalationReason ?? 'clarification';
         if (answer === 'accept') {
-          // No trusted contacts are configured yet (Phase 3). Say so
-          // honestly and end politely — never invent a contact.
-          log.warn({ msg: 'Human help accepted, but no contact configured' });
-          sessionManager.updateSession(callId, { escalationOffered: false });
+          sessionManager.updateSession(callId, {
+            escalationOffered: false,
+            escalationReason: null,
+          });
+          const outcome = await attemptEscalation(
+            reason === 'emergency' ? 'emergency' : 'human-help'
+          );
+          if (outcome === 'transferred') {
+            // Transfer accepted — keep the WebSocket open and wait
+            // for Exotel's stop. Do not close, do not speak more.
+            processingUtterance = false;
+            return;
+          }
+          if (outcome === 'contact-called') {
+            await speakAndMaybeEnd(GOODBYE, true);
+            processingUtterance = false;
+            return;
+          }
+          log.warn({ msg: 'Human help accepted, but no transfer or contact available' });
           await speak(NO_CONTACT_MESSAGE);
           await speakAndMaybeEnd(GOODBYE, true);
           processingUtterance = false;
@@ -524,18 +635,32 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
         if (answer === 'decline') {
           sessionManager.updateSession(callId, {
             escalationOffered: false,
+            escalationReason: null,
             retryCount: 0,
           });
+          if (reason === 'emergency') {
+            // 112 advice was already given; no further AI chat.
+            await speakAndMaybeEnd(GOODBYE, true);
+            processingUtterance = false;
+            return;
+          }
           await speak(ESCALATION_DECLINED_MESSAGE);
           sessionManager.updateSession(callId, { state: 'listening' });
           processingUtterance = false;
           return;
         }
-        // Unclear answer — treat this turn as a fresh question.
+        // Unclear answer — for an emergency, end the call (no
+        // further AI chat); otherwise treat it as a fresh question.
         sessionManager.updateSession(callId, {
           escalationOffered: false,
+          escalationReason: null,
           retryCount: 0,
         });
+        if (reason === 'emergency') {
+          await speakAndMaybeEnd(GOODBYE, true);
+          processingUtterance = false;
+          return;
+        }
         log.info({ msg: 'Escalation answer unclear, treating turn as a new question' });
       }
 
@@ -847,12 +972,14 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
       case 'stop':
         log.info({ msg: 'Exotel stop', reason: msg.reason });
         // Never call the transfer API after stop (Exotel docs).
-        // Close at once: the DB save is fire-and-forget, because a
-        // slow / unreachable Supabase must never delay hanging up
-        // (found by the Phase 1 smoke test — awaiting the save
-        // left the socket open after stop).
+        // Close at once: the DB save and session_end are
+        // fire-and-forget, because a slow / unreachable service
+        // must never delay hanging up (found by the Phase 1
+        // smoke test — awaiting the save left the socket open
+        // after stop).
         resetSilenceTimers();
         sessionManager.updateSession(callId, { state: 'ended' });
+        sendSessionEndBestEffort();
         saveCallToDb().catch((err) => log.error({ msg: 'Failed to save call to DB', err }));
         sessionManager.deleteSession(callId);
         if (ws.readyState === WebSocket.OPEN) ws.close();
@@ -864,11 +991,11 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
     log.info({ msg: 'WebSocket closed' });
     resetSilenceTimers();
     if (absoluteSilenceTimer) clearTimeout(absoluteSilenceTimer);
-    // Phase 1: no session_end POST here — its exact body is part of
-    // the Phase 3 transfer work, and a wrong call would be worse
-    // than none. Closing the WebSocket is how the bot ends the call;
-    // ECC hangs up the caller (Exotel docs).
-    // DB save is fire-and-forget so a slow Supabase never delays cleanup.
+    // Closing the WebSocket is how the bot ends the call; ECC hangs
+    // up the caller. session_end is best-effort (Phase 3) and the
+    // DB save is fire-and-forget, so a slow service never delays
+    // cleanup.
+    sendSessionEndBestEffort();
     saveCallToDb().catch((err) => log.error({ msg: 'Failed to save call to DB', err }));
     sessionManager.deleteSession(callId);
   });
@@ -877,6 +1004,7 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
     log.error({ msg: 'WebSocket error', err });
     resetSilenceTimers();
     if (absoluteSilenceTimer) clearTimeout(absoluteSilenceTimer);
+    sendSessionEndBestEffort();
     saveCallToDb().catch((e) => log.error({ msg: 'Failed to save call to DB', err: e }));
     sessionManager.deleteSession(callId);
   });

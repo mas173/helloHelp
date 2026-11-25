@@ -21,6 +21,8 @@ import { sessionManager } from '../ws/sessionManager';
 import { transcribeAudio } from '../pipeline/stt';
 import { synthesize } from '../pipeline/tts';
 import { generateResponse, type Turn } from '../pipeline/llm';
+import { checkSafety } from '../pipeline/safety';
+import { detectLanguageFromTranscript } from '../pipeline/language';
 import { decodeBase64Pcm } from '../ws/exotelProtocol';
 
 const router = Router();
@@ -188,6 +190,23 @@ router.post('/voice/respond', async (req: Request, res: Response) => {
   const result = validateVoiceRespond(req.body);
   if (!result.ok) {
     res.status(400).json({ error: result.error });
+    return;
+  }
+  // Safety first (Phase 3): an emergency / OTP / scam transcript
+  // never reaches the LLM — the warning is the whole reply, so
+  // the assistant can never ask for or repeat an OTP here either.
+  const safety = checkSafety(result.value.transcript);
+  if (
+    safety.action === 'emergency' ||
+    safety.action === 'otp_warning' ||
+    safety.action === 'scam_warning'
+  ) {
+    res.json({
+      text: safety.response ?? '',
+      language: detectLanguageFromTranscript(result.value.transcript),
+      reminderExtracted: null,
+      safetyAction: safety.action,
+    });
     return;
   }
   try {
