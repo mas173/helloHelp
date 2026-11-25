@@ -31,6 +31,7 @@ const envSchema = z.object({
   EXOTEL_SUBDOMAIN: z.string().default('api.exotel.com'),
   EXOTEL_CALLER_ID: z.string().default(isTest ? '08012345678' : '').refine(val => isTest || val.length > 0, 'EXOTEL_CALLER_ID is required'),
   EXOTEL_APP_ID: z.string().default(isTest ? 'test_app_id' : '').refine(val => isTest || val.length > 0, 'EXOTEL_APP_ID is required'),
+  EXOTEL_BOT_ID: z.string().default('hellohelp'),
 
   SUPABASE_URL: z.string().default(isTest ? 'https://example.supabase.co' : '').refine(val => isTest || z.string().url().safeParse(val).success, 'SUPABASE_URL must be a valid URL'),
   SUPABASE_SERVICE_KEY: z.string().default(isTest ? 'test_service_key' : '').refine(val => isTest || val.length > 0, 'SUPABASE_SERVICE_KEY is required'),
@@ -79,6 +80,7 @@ export const config = {
   exotelSubdomain: env.EXOTEL_SUBDOMAIN,
   exotelCallerId: env.EXOTEL_CALLER_ID,
   exotelAppId: env.EXOTEL_APP_ID,
+  exotelBotId: env.EXOTEL_BOT_ID,
   supabaseUrl: env.SUPABASE_URL,
   supabaseServiceKey: env.SUPABASE_SERVICE_KEY,
   baseUrl: env.BASE_URL,

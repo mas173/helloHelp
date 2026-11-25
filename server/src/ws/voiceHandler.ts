@@ -30,6 +30,16 @@ import {
 } from './intents';
 import { createCallLogger } from '../logger';
 import { supabase } from '../db/client';
+import {
+  EXOTEL_DEFAULT_SAMPLE_RATE,
+  buildClearMessage,
+  buildMarkMessage,
+  buildMediaMessage,
+  chunkPcmForExotel,
+  parseExotelMessage,
+  type ExotelInbound,
+} from './exotelProtocol';
+import { consumeExotelToken } from './exotelTokens';
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
@@ -48,6 +58,7 @@ const REMINDER_SAVED_HI = 'Theek hai, reminder set kar diya hai.';
 const REMINDER_SAVED_EN = 'Okay, your reminder is set.';
 const REMINDER_CANCELLED_HI = 'Theek hai, reminder set nahi kiya.';
 const REMINDER_CANCELLED_EN = "Okay, I won't set the reminder.";
+const GREETING_MARK_NAME = 'greeting-done';
 
 // IST offset
 const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
@@ -75,15 +86,42 @@ function splitIntoSentences(text: string): string[] {
 // ─── Main handler ─────────────────────────────────────────────────────────────
 
 export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void {
-  // Extract callId and phone from query params (Exotel passes these)
   const url = new URL(req.url ?? '/', `http://${req.headers.host}`);
-  const callId = url.searchParams.get('callId') ?? `call_${Date.now()}`;
-  const phoneRaw = url.searchParams.get('phone') ?? 'unknown';
+  // Exotel mode: /ws/voice/<token> — the token was registered by the
+  // bot endpoint (GET /bots/hellohelp/<token>). Demo mode:
+  // /ws/voice?callId=...&phone=... with raw binary PCM (unchanged).
+  const pathParts = url.pathname.split('/').filter(Boolean);
+  const exotelToken = pathParts.length >= 3 ? pathParts[2] : undefined;
+  const exotelMode = Boolean(exotelToken);
 
-  const session = sessionManager.createSession(callId, phoneRaw);
-  const log = createCallLogger(callId, session.phoneMasked);
+  if (exotelToken && !consumeExotelToken(exotelToken)) {
+    createCallLogger('exotel-rejected', '').warn({ msg: 'WebSocket rejected: invalid or expired Exotel token' });
+    ws.close(1008, 'Invalid or expired Exotel token');
+    return;
+  }
 
-  log.info({ msg: 'Voice WebSocket connected' });
+  // In Exotel mode the real callId / phone arrive later, in the
+  // `start` event (call_sid, from, to). Until then there is no
+  // session and no greeting — the greeting starts on `start`.
+  let callId = url.searchParams.get('callId') ?? `call_${Date.now()}`;
+  let phoneRaw = url.searchParams.get('phone') ?? 'unknown';
+  let log = createCallLogger(callId, '***');
+
+  // Exotel stream state (null until `start`).
+  let streamSid: string | null = null;
+  let exotelStarted = false;
+  let callSetupUrl: string | null = null;
+  // Transfer / session-end URLs from call_setup_url (Phase 3 uses
+  // these to hand the caller to an agent; Phase 1 only stores them).
+  let transferUrl: string | null = null;
+  let transferToken: string | null = null;
+
+  if (!exotelMode) {
+    const session = sessionManager.createSession(callId, phoneRaw);
+    log = createCallLogger(callId, session.phoneMasked);
+  }
+
+  log.info({ msg: 'Voice WebSocket connected', exotelMode });
 
   // Audio accumulation
   let audioBuffer: Buffer = Buffer.alloc(0);
@@ -125,8 +163,101 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
   }
 
   function sendPcm(pcm: Buffer) {
-    if (ws.readyState === WebSocket.OPEN) {
-      ws.send(pcm);
+    if (ws.readyState !== WebSocket.OPEN) return;
+    if (exotelMode) {
+      // Exotel: JSON media messages, audio chunked to 3.2 KB
+      // multiples of 320 bytes (see exotelProtocol.ts).
+      if (!streamSid) {
+        log.warn({ msg: 'Dropping TTS audio: no Exotel stream yet' });
+        return;
+      }
+      for (const chunk of chunkPcmForExotel(pcm)) {
+        ws.send(buildMediaMessage(streamSid, chunk));
+      }
+      return;
+    }
+    // Demo mode: raw binary PCM, unchanged.
+    ws.send(pcm);
+  }
+
+  function sendExotelClear() {
+    if (exotelMode && streamSid && ws.readyState === WebSocket.OPEN) {
+      ws.send(buildClearMessage(streamSid));
+    }
+  }
+
+  function sendExotelMark(name: string) {
+    if (exotelMode && streamSid && ws.readyState === WebSocket.OPEN) {
+      ws.send(buildMarkMessage(streamSid, name));
+    }
+  }
+
+  /**
+   * Best-effort call to start.custom_parameters.call_setup_url.
+   * POST {} returns the transfer URL + token for this call (valid
+   * 6 hours). A failure here must not fail the call — transfer is
+   * Phase 3; greeting and answering work without it.
+   */
+  async function fetchCallSetup(url: string): Promise<void> {
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+        signal: AbortSignal.timeout(5_000),
+      });
+      if (!res.ok) {
+        log.warn({ msg: 'call_setup_url failed, continuing without transfer', status: res.status });
+        return;
+      }
+      const data = (await res.json()) as {
+        response?: { data?: { webhook_config?: { pre_agent_transfer?: { url?: string; auth?: { config?: { token?: string } } } } } };
+      };
+      const transfer = data?.response?.data?.webhook_config?.pre_agent_transfer;
+      if (transfer?.url) transferUrl = transfer.url;
+      if (transfer?.auth?.config?.token) transferToken = transfer.auth.config.token;
+      log.info({ msg: 'call_setup_url done', hasTransferUrl: Boolean(transferUrl) });
+    } catch (err) {
+      log.warn({ msg: 'call_setup_url error, continuing without transfer', err });
+    }
+  }
+
+  async function startExotelCall(start: Extract<ExotelInbound, { event: 'start' }>): Promise<void> {
+    if (exotelStarted) return;
+    exotelStarted = true;
+    streamSid = start.streamSid;
+    callSetupUrl = start.callSetupUrl ?? null;
+    callId = start.callSid ?? start.streamSid;
+    phoneRaw = start.from ?? 'unknown';
+    const session = sessionManager.createSession(callId, phoneRaw);
+    log = createCallLogger(callId, session.phoneMasked);
+    log.info({
+      msg: 'Exotel call started',
+      streamSid,
+      to: start.to,
+      sampleRate: start.sampleRate,
+      hasCallSetupUrl: Boolean(callSetupUrl),
+    });
+    if (start.sampleRate !== EXOTEL_DEFAULT_SAMPLE_RATE) {
+      log.warn({
+        msg: 'Exotel sample rate is not 8000 Hz — STT/TTS assume 8000 Hz; agree 8000 Hz in Exotel setup',
+        sampleRate: start.sampleRate,
+      });
+    }
+    if (callSetupUrl) {
+      // Fire and forget: do not delay the greeting on this request.
+      fetchCallSetup(callSetupUrl).catch((err) =>
+        log.warn({ msg: 'call_setup_url async error', err })
+      );
+    }
+    try {
+      sessionManager.updateSession(callId, { state: 'greeting' });
+      await speak(GREETING);
+      sendExotelMark(GREETING_MARK_NAME);
+      sessionManager.updateSession(callId, { state: 'listening' });
+      startAbsoluteSilenceTimer();
+    } catch (err) {
+      log.error({ msg: 'Greeting failed', err });
     }
   }
 
@@ -586,33 +717,40 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
 
   // ── Startup ──
 
-  (async () => {
-    try {
-      sessionManager.updateSession(callId, { state: 'greeting' });
-      await speak(GREETING);
-      sessionManager.updateSession(callId, { state: 'listening' });
-      startAbsoluteSilenceTimer();
-    } catch (err) {
-      log.error({ msg: 'Greeting failed', err });
-    }
-  })().catch(err => log.error({ msg: 'Startup error', err }));
+  // Demo mode only: the session already exists, so greet at once.
+  // Exotel mode: the greeting waits for the `start` event, which
+  // carries the caller's number and the stream_sid.
+  if (!exotelMode) {
+    (async () => {
+      try {
+        sessionManager.updateSession(callId, { state: 'greeting' });
+        await speak(GREETING);
+        sessionManager.updateSession(callId, { state: 'listening' });
+        startAbsoluteSilenceTimer();
+      } catch (err) {
+        log.error({ msg: 'Greeting failed', err });
+      }
+    })().catch(err => log.error({ msg: 'Startup error', err }));
+  }
 
-  // ── Incoming audio ──
+  // ── Incoming audio (shared by demo binary PCM and Exotel media) ──
 
-  ws.on('message', (data: Buffer | ArrayBuffer | Buffer[], isBinary: boolean) => {
-    if (!isBinary) return; // ignore text frames
-
-    const chunk = Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer);
+  function handlePcmChunk(chunk: Buffer): void {
     const s = sessionManager.getSession(callId);
     if (!s || s.state === 'ended') return;
 
-    // Barge-in: if speaking, abort
-    if (s.state === 'speaking') {
+    const rms = calculateRms(chunk);
+
+    // Barge-in only on real speech, not on silence. Exotel streams
+    // continuously, so silence frames arrive while the bot is
+    // speaking — treating them as barge-in would abort every
+    // greeting immediately (found by the Phase 1 smoke test).
+    if (rms > SILENCE_THRESHOLD && s.state === 'speaking') {
       bargeIn = true;
+      sendExotelClear();
       sessionManager.updateSession(callId, { state: 'listening', isSpeaking: false });
     }
 
-    const rms = calculateRms(chunk);
     audioBuffer = Buffer.concat([audioBuffer, chunk]);
 
     if (rms > SILENCE_THRESHOLD) {
@@ -649,21 +787,97 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
         }
       }
     }
+  }
+
+  // ── Incoming WebSocket frames ──
+
+  ws.on('message', (data: Buffer | ArrayBuffer | Buffer[], isBinary: boolean) => {
+    if (isBinary) {
+      // Demo mode: raw binary PCM. Exotel never sends binary frames.
+      if (exotelMode) {
+        log.warn({ msg: 'Ignoring binary frame on an Exotel connection' });
+        return;
+      }
+      const chunk = Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer);
+      handlePcmChunk(chunk);
+      return;
+    }
+
+    // Text frames: Exotel JSON protocol. Demo clients send none.
+    const text = Buffer.isBuffer(data) ? data.toString('utf-8') : String(data);
+    const msg = parseExotelMessage(text);
+    if (!msg) {
+      log.warn({ msg: 'Ignoring malformed Exotel message' });
+      return;
+    }
+
+    switch (msg.event) {
+      case 'connected':
+        log.info({ msg: 'Exotel connected, waiting for start' });
+        break;
+      case 'start':
+        startExotelCall(msg).catch((err) =>
+          log.error({ msg: 'startExotelCall error', err })
+        );
+        break;
+      case 'media':
+        if (!exotelStarted) {
+          log.warn({ msg: 'Exotel media before start, ignoring' });
+          return;
+        }
+        if (msg.streamSid !== streamSid) {
+          log.warn({ msg: 'Exotel media for an unknown stream, ignoring' });
+          return;
+        }
+        handlePcmChunk(msg.payload);
+        break;
+      case 'dtmf': {
+        log.info({ msg: 'Exotel DTMF', digit: msg.digit });
+        const s = sessionManager.getSession(callId);
+        if (s?.state === 'speaking') {
+          bargeIn = true;
+          sendExotelClear();
+          sessionManager.updateSession(callId, { state: 'listening', isSpeaking: false });
+        }
+        break;
+      }
+      case 'mark':
+        log.info({ msg: 'Exotel mark played', name: msg.name });
+        break;
+      case 'stop':
+        log.info({ msg: 'Exotel stop', reason: msg.reason });
+        // Never call the transfer API after stop (Exotel docs).
+        // Close at once: the DB save is fire-and-forget, because a
+        // slow / unreachable Supabase must never delay hanging up
+        // (found by the Phase 1 smoke test — awaiting the save
+        // left the socket open after stop).
+        resetSilenceTimers();
+        sessionManager.updateSession(callId, { state: 'ended' });
+        saveCallToDb().catch((err) => log.error({ msg: 'Failed to save call to DB', err }));
+        sessionManager.deleteSession(callId);
+        if (ws.readyState === WebSocket.OPEN) ws.close();
+        break;
+    }
   });
 
-  ws.on('close', async () => {
+  ws.on('close', () => {
     log.info({ msg: 'WebSocket closed' });
     resetSilenceTimers();
     if (absoluteSilenceTimer) clearTimeout(absoluteSilenceTimer);
-    await saveCallToDb();
+    // Phase 1: no session_end POST here — its exact body is part of
+    // the Phase 3 transfer work, and a wrong call would be worse
+    // than none. Closing the WebSocket is how the bot ends the call;
+    // ECC hangs up the caller (Exotel docs).
+    // DB save is fire-and-forget so a slow Supabase never delays cleanup.
+    saveCallToDb().catch((err) => log.error({ msg: 'Failed to save call to DB', err }));
     sessionManager.deleteSession(callId);
   });
 
-  ws.on('error', async (err) => {
+  ws.on('error', (err) => {
     log.error({ msg: 'WebSocket error', err });
     resetSilenceTimers();
     if (absoluteSilenceTimer) clearTimeout(absoluteSilenceTimer);
-    await saveCallToDb();
+    saveCallToDb().catch((e) => log.error({ msg: 'Failed to save call to DB', err: e }));
     sessionManager.deleteSession(callId);
   });
 }
