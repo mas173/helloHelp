@@ -1,12 +1,12 @@
 import React, { useState } from 'react'
 import { useHelloHelp } from '../hooks/useHelloHelp'
 import { useWebRTC } from '../hooks/useWebRTC'
-import { CallButton } from '../components/CallButton'
-import { WaveAnimation } from '../components/WaveAnimation'
+import CallButton from '../components/CallButton'
+import WaveAnimation from '../components/WaveAnimation'
 import { Transcript } from '../components/Transcript'
 
 export const Demo: React.FC = () => {
-  const { phase, transcript, error, isConnected, startCall: initHelloHelp, endCall: stopHelloHelp, handleWsMessage } = useHelloHelp()
+  const { phase, transcript, error, startCall: initHelloHelp, endCall: stopHelloHelp, handleWsMessage } = useHelloHelp()
   const [demoPhone, setDemoPhone] = useState('+919876543210')
 
   // Construct WebSocket URL pointing to current host /ws/voice

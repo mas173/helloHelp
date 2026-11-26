@@ -1,5 +1,6 @@
 import { config } from '../config';
 import { createCallLogger } from '../logger';
+import { recordFailure } from '../observability/alerts';
 import {
   normalizeSttLanguage,
   resolveSttLanguageCode,
@@ -103,6 +104,7 @@ export async function transcribeAudio(
       return result;
     } catch (retryErr) {
       log.error({ msg: 'STT retry failed', err: retryErr });
+      recordFailure('stt', callId, retryErr instanceof Error ? retryErr.message : 'STT failed');
       throw retryErr;
     }
   }

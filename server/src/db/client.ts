@@ -30,6 +30,15 @@ export interface Call {
   turn_count: number;
   transcript_turns: Array<{ role: string; text: string; ts: number }>;
   created_at: string;
+  // Phase 5: caller phone (masked) and per-call AI cost. New rows
+  // store no transcript_turns; old rows keep theirs until the
+  // retention job clears them.
+  phone_masked?: string | null;
+  stt_seconds?: number | null;
+  tts_chars?: number | null;
+  gemini_input_tokens?: number | null;
+  gemini_output_tokens?: number | null;
+  cost_inr?: number | null;
 }
 
 export interface Reminder {

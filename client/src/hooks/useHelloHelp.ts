@@ -52,9 +52,13 @@ export function useHelloHelp(): HelloHelpControls {
         setState(prev => {
           // If not final, update the last non-final entry for the same speaker
           if (!isFinal) {
-            const lastIdx = prev.transcript.findLastIndex(
-              e => e.speaker === speaker && !e.isFinal
-            )
+            // findLastIndex needs lib es2023; this loop is the same
+            // search and works on the project's current lib.
+            let lastIdx = -1
+            for (let i = prev.transcript.length - 1; i >= 0; i--) {
+              const e = prev.transcript[i]
+              if (e && e.speaker === speaker && !e.isFinal) { lastIdx = i; break }
+            }
             if (lastIdx >= 0) {
               const updated = [...prev.transcript]
               updated[lastIdx] = { ...updated[lastIdx], text }

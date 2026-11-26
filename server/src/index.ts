@@ -15,6 +15,8 @@ import contactsRouter from './routes/contacts';
 import exotelRouter from './routes/exotelCallback';
 import exotelBotRouter from './routes/exotelBot';
 import { handleVoiceConnection } from './ws/voiceHandler';
+import { startReminderScheduler } from './reminders/scheduler';
+import { startRetentionJob } from './observability/retention';
 
 // ─── App Setup ────────────────────────────────────────────────────────────────
 
@@ -101,6 +103,15 @@ server.listen(config.port, () => {
     },
     `🚀 HelloHelp server running on port ${config.port} [${config.nodeEnv}]`
   );
+
+  // Background jobs, skipped in tests (a test run must not fire
+  // real reminder calls or delete real call rows).
+  // NOTE (Phase 5 fix): startReminderScheduler was defined but
+  // never called, so due reminders never fired an outbound call.
+  if (config.nodeEnv !== 'test') {
+    startReminderScheduler();
+    startRetentionJob();
+  }
 });
 
 // ─── Graceful Shutdown ────────────────────────────────────────────────────────

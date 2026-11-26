@@ -1,5 +1,6 @@
 import { config } from '../config';
 import { createCallLogger } from '../logger';
+import { recordFailure } from '../observability/alerts';
 
 const TTS_URL = 'https://api.sarvam.ai/text-to-speech';
 const WAV_HEADER_BYTES = 44;
@@ -52,6 +53,7 @@ export async function synthesize(text: string, language: string, callId: string)
       return pcm;
     } catch (retryErr) {
       log.error({ msg: 'TTS retry failed', err: retryErr });
+      recordFailure('tts', callId, retryErr instanceof Error ? retryErr.message : 'TTS failed');
       throw retryErr;
     }
   }
