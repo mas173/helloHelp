@@ -40,6 +40,7 @@ import {
   matchRemindersForCancel,
 } from '../reminders/manage';
 import { generateResponse, searchSchemes, simplifyLastAnswer, dontKnowMessage, isSchemeQuestion, type ReminderExtraction } from '../pipeline/llm';
+import { answerInLanguage, findEverydayAnswer } from '../pipeline/everydayInfo';
 import {
   getLastModelAnswer,
   isCancelReminderRequest,
@@ -873,26 +874,45 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
       sessionManager.updateSession(callId, { history: history.slice(-6) });
 
       // 9. Search schemes. Scheme answers come ONLY from the
-      // schemes table, never from model memory. A scheme question
-      // with no matching row takes the don't-know path: say so
-      // plainly, offer human help, and let the caller's yes/no on
-      // the next turn drive the Phase 3 escalation (step 6b).
+      // schemes table, never from model memory. When no scheme
+      // matches, try the curated everyday answers next (UPI,
+      // pension status, helplines, ...); only when neither has an
+      // answer does a scheme question take the don't-know path:
+      // say so plainly, offer human help, and let the caller's
+      // yes/no on the next turn drive the Phase 3 escalation
+      // (step 6b).
       const schemeResult = await searchSchemes(transcript);
-      if (!schemeResult.found && isSchemeQuestion(transcript)) {
-        const dontKnowSession = sessionManager.getSession(callId)!;
-        const message = dontKnowMessage(dontKnowSession.language);
-        log.info({ msg: 'Scheme question with no match, taking don\'t-know path', transcript });
-        sessionManager.updateSession(callId, {
-          escalationOffered: true,
-          escalationReason: 'clarification',
-          history: [...dontKnowSession.history, { role: 'model' as const, text: message }].slice(-6),
-        });
-        await speak(message);
-        sessionManager.updateSession(callId, { state: 'listening' });
-        processingUtterance = false;
-        return;
+      let schemeContext = schemeResult.context;
+      if (!schemeResult.found) {
+        const everyday = findEverydayAnswer(transcript);
+        if (everyday) {
+          const everydaySession = sessionManager.getSession(callId)!;
+          const message = answerInLanguage(everyday, everydaySession.language);
+          log.info({ msg: 'Everyday answer from curated source', topic: everyday.id });
+          sessionManager.updateSession(callId, {
+            history: [...everydaySession.history, { role: 'model' as const, text: message }].slice(-6),
+          });
+          await speak(message);
+          sessionManager.updateSession(callId, { state: 'listening' });
+          processingUtterance = false;
+          return;
+        }
+        if (isSchemeQuestion(transcript)) {
+          const dontKnowSession = sessionManager.getSession(callId)!;
+          const message = dontKnowMessage(dontKnowSession.language);
+          log.info({ msg: 'Scheme question with no match, taking don\'t-know path', transcript });
+          sessionManager.updateSession(callId, {
+            escalationOffered: true,
+            escalationReason: 'clarification',
+            history: [...dontKnowSession.history, { role: 'model' as const, text: message }].slice(-6),
+          });
+          await speak(message);
+          sessionManager.updateSession(callId, { state: 'listening' });
+          processingUtterance = false;
+          return;
+        }
+        schemeContext = '';
       }
-      const schemeContext = schemeResult.context;
 
       // 10. Build extra context (IST time for reminders)
       let contextNote: string | undefined = schemeContext || undefined;
