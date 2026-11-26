@@ -39,7 +39,7 @@ import {
   listPendingReminders,
   matchRemindersForCancel,
 } from '../reminders/manage';
-import { generateResponse, searchSchemes, simplifyLastAnswer, type ReminderExtraction } from '../pipeline/llm';
+import { generateResponse, searchSchemes, simplifyLastAnswer, dontKnowMessage, isSchemeQuestion, type ReminderExtraction } from '../pipeline/llm';
 import {
   getLastModelAnswer,
   isCancelReminderRequest,
@@ -872,8 +872,27 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
       const history = [...updatedSession.history, { role: 'user' as const, text: transcript }];
       sessionManager.updateSession(callId, { history: history.slice(-6) });
 
-      // 9. Search schemes
-      const schemeContext = await searchSchemes(transcript);
+      // 9. Search schemes. Scheme answers come ONLY from the
+      // schemes table, never from model memory. A scheme question
+      // with no matching row takes the don't-know path: say so
+      // plainly, offer human help, and let the caller's yes/no on
+      // the next turn drive the Phase 3 escalation (step 6b).
+      const schemeResult = await searchSchemes(transcript);
+      if (!schemeResult.found && isSchemeQuestion(transcript)) {
+        const dontKnowSession = sessionManager.getSession(callId)!;
+        const message = dontKnowMessage(dontKnowSession.language);
+        log.info({ msg: 'Scheme question with no match, taking don\'t-know path', transcript });
+        sessionManager.updateSession(callId, {
+          escalationOffered: true,
+          escalationReason: 'clarification',
+          history: [...dontKnowSession.history, { role: 'model' as const, text: message }].slice(-6),
+        });
+        await speak(message);
+        sessionManager.updateSession(callId, { state: 'listening' });
+        processingUtterance = false;
+        return;
+      }
+      const schemeContext = schemeResult.context;
 
       // 10. Build extra context (IST time for reminders)
       let contextNote: string | undefined = schemeContext || undefined;
