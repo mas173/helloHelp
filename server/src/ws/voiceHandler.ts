@@ -32,10 +32,20 @@ import {
   type TransferIntent,
 } from './exotelTransfer';
 import { confirmReminder, formatReminderConfirmation, istToUtc } from '../reminders/parser';
-import { generateResponse, searchSchemes, simplifyLastAnswer, type ReminderExtraction } from '../pipeline/llm';
+import {
+  cancelReminder,
+  formatReminderList,
+  interpretCancelSelection,
+  listPendingReminders,
+  matchRemindersForCancel,
+} from '../reminders/manage';
+import { generateResponse, searchSchemes, simplifyLastAnswer, dontKnowMessage, isSchemeQuestion, type ReminderExtraction } from '../pipeline/llm';
+import { answerInLanguage, findEverydayAnswer } from '../pipeline/everydayInfo';
 import {
   getLastModelAnswer,
+  isCancelReminderRequest,
   isEndRequest,
+  isListRemindersRequest,
   isRepeatRequest,
   isSimplifyRequest,
 } from './intents';
@@ -70,6 +80,12 @@ const REMINDER_SAVED_HI = 'Theek hai, reminder set kar diya hai.';
 const REMINDER_SAVED_EN = 'Okay, your reminder is set.';
 const REMINDER_CANCELLED_HI = 'Theek hai, reminder set nahi kiya.';
 const REMINDER_CANCELLED_EN = "Okay, I won't set the reminder.";
+const REMINDER_NO_MATCH_HI = 'Aisa koi reminder nahi mila.';
+const REMINDER_NO_MATCH_EN = 'I could not find a reminder like that.';
+const REMINDER_CANCEL_DONE_HI = 'Theek hai, reminder cancel kar diya hai.';
+const REMINDER_CANCEL_DONE_EN = 'Okay, the reminder is cancelled.';
+const REMINDER_WHICH_ONE_HI = 'Kaunsi wali cancel karun? Pehli ya dusri?';
+const REMINDER_WHICH_ONE_EN = 'Which one should I cancel? The first or the second?';
 const GREETING_MARK_NAME = 'greeting-done';
 
 // IST offset
@@ -755,13 +771,148 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
         return;
       }
 
+      // 7c. Answer to "kaunsi wali cancel karun?" — the caller is
+      // picking one of several matching reminders. Checked after the
+      // reminder confirmation above, so a pending confirmation still
+      // takes priority over a cancel choice.
+      const cancelSession = sessionManager.getSession(callId)!;
+      if (cancelSession.pendingCancelMatches) {
+        const matches = cancelSession.pendingCancelMatches;
+        const picked = interpretCancelSelection(transcript, matches);
+        if (picked !== null) {
+          const chosen = matches[picked];
+          sessionManager.updateSession(callId, { pendingCancelMatches: null });
+          const done = await cancelReminder(chosen.id, cancelSession.phoneMasked);
+          const message = done
+            ? cancelSession.language === 'en'
+              ? REMINDER_CANCEL_DONE_EN
+              : REMINDER_CANCEL_DONE_HI
+            : ERROR_MSG;
+          const afterCancel = sessionManager.getSession(callId)!;
+          sessionManager.updateSession(callId, {
+            history: [...afterCancel.history, { role: 'model' as const, text: message }].slice(-6),
+          });
+          await speak(message);
+          sessionManager.updateSession(callId, { state: 'listening' });
+          processingUtterance = false;
+          return;
+        }
+        // Unclear — read the matches again and ask once more.
+        log.info({ msg: 'Cancel choice unclear, asking again' });
+        await speak(
+          formatReminderList(matches, cancelSession.language) +
+            ' ' +
+            (cancelSession.language === 'en' ? REMINDER_WHICH_ONE_EN : REMINDER_WHICH_ONE_HI)
+        );
+        sessionManager.updateSession(callId, { state: 'listening' });
+        processingUtterance = false;
+        return;
+      }
+
+      // 7d. List reminders by voice — read the caller's pending
+      // reminders back, in their language. Scoped to the caller's
+      // masked phone number, never another user's.
+      const listSession = sessionManager.getSession(callId)!;
+      if (isListRemindersRequest(transcript)) {
+        const pending = await listPendingReminders(listSession.phoneMasked);
+        const message = formatReminderList(pending, listSession.language);
+        const afterList = sessionManager.getSession(callId)!;
+        sessionManager.updateSession(callId, {
+          history: [...afterList.history, { role: 'model' as const, text: message }].slice(-6),
+        });
+        await speak(message);
+        sessionManager.updateSession(callId, { state: 'listening' });
+        processingUtterance = false;
+        return;
+      }
+
+      // 7e. Cancel a reminder by voice — by time, by task words, or
+      // both. One match cancels at once; several matches ask the
+      // caller to choose; no match is said honestly.
+      const cancelReqSession = sessionManager.getSession(callId)!;
+      if (isCancelReminderRequest(transcript)) {
+        const pending = await listPendingReminders(cancelReqSession.phoneMasked);
+        const matches = matchRemindersForCancel(pending, transcript);
+        if (matches.length === 0) {
+          const message =
+            cancelReqSession.language === 'en' ? REMINDER_NO_MATCH_EN : REMINDER_NO_MATCH_HI;
+          await speak(message);
+          sessionManager.updateSession(callId, { state: 'listening' });
+          processingUtterance = false;
+          return;
+        }
+        if (matches.length === 1) {
+          const done = await cancelReminder(matches[0].id, cancelReqSession.phoneMasked);
+          const message = done
+            ? cancelReqSession.language === 'en'
+              ? REMINDER_CANCEL_DONE_EN
+              : REMINDER_CANCEL_DONE_HI
+            : ERROR_MSG;
+          const afterCancel = sessionManager.getSession(callId)!;
+          sessionManager.updateSession(callId, {
+            history: [...afterCancel.history, { role: 'model' as const, text: message }].slice(-6),
+          });
+          await speak(message);
+          sessionManager.updateSession(callId, { state: 'listening' });
+          processingUtterance = false;
+          return;
+        }
+        sessionManager.updateSession(callId, { pendingCancelMatches: matches });
+        await speak(
+          formatReminderList(matches, cancelReqSession.language) +
+            ' ' +
+            (cancelReqSession.language === 'en' ? REMINDER_WHICH_ONE_EN : REMINDER_WHICH_ONE_HI)
+        );
+        sessionManager.updateSession(callId, { state: 'listening' });
+        processingUtterance = false;
+        return;
+      }
+
       // 8. Add user turn to history
       const updatedSession = sessionManager.getSession(callId)!;
       const history = [...updatedSession.history, { role: 'user' as const, text: transcript }];
       sessionManager.updateSession(callId, { history: history.slice(-6) });
 
-      // 9. Search schemes
-      const schemeContext = await searchSchemes(transcript);
+      // 9. Search schemes. Scheme answers come ONLY from the
+      // schemes table, never from model memory. When no scheme
+      // matches, try the curated everyday answers next (UPI,
+      // pension status, helplines, ...); only when neither has an
+      // answer does a scheme question take the don't-know path:
+      // say so plainly, offer human help, and let the caller's
+      // yes/no on the next turn drive the Phase 3 escalation
+      // (step 6b).
+      const schemeResult = await searchSchemes(transcript);
+      let schemeContext = schemeResult.context;
+      if (!schemeResult.found) {
+        const everyday = findEverydayAnswer(transcript);
+        if (everyday) {
+          const everydaySession = sessionManager.getSession(callId)!;
+          const message = answerInLanguage(everyday, everydaySession.language);
+          log.info({ msg: 'Everyday answer from curated source', topic: everyday.id });
+          sessionManager.updateSession(callId, {
+            history: [...everydaySession.history, { role: 'model' as const, text: message }].slice(-6),
+          });
+          await speak(message);
+          sessionManager.updateSession(callId, { state: 'listening' });
+          processingUtterance = false;
+          return;
+        }
+        if (isSchemeQuestion(transcript)) {
+          const dontKnowSession = sessionManager.getSession(callId)!;
+          const message = dontKnowMessage(dontKnowSession.language);
+          log.info({ msg: 'Scheme question with no match, taking don\'t-know path', transcript });
+          sessionManager.updateSession(callId, {
+            escalationOffered: true,
+            escalationReason: 'clarification',
+            history: [...dontKnowSession.history, { role: 'model' as const, text: message }].slice(-6),
+          });
+          await speak(message);
+          sessionManager.updateSession(callId, { state: 'listening' });
+          processingUtterance = false;
+          return;
+        }
+        schemeContext = '';
+      }
 
       // 10. Build extra context (IST time for reminders)
       let contextNote: string | undefined = schemeContext || undefined;

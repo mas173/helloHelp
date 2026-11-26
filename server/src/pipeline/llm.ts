@@ -204,32 +204,73 @@ export async function simplifyLastAnswer(
   }
 }
 
-export async function searchSchemes(query: string): Promise<string> {
+export async function searchSchemes(query: string): Promise<SchemeSearchResult> {
   const keywords = query
     .toLowerCase()
     .split(/\s+/)
     .filter(w => w.length > 2);
 
-  if (keywords.length === 0) return '';
+  if (keywords.length === 0) return { found: false, context: '' };
 
   try {
     const { data, error } = await supabase
       .from('schemes')
-      .select('name, name_hindi, eligibility, documents, how_to_apply, helpline')
+      .select('name, name_hindi, eligibility, documents, how_to_apply, helpline, source_url')
       .overlaps('keywords', keywords)
       .limit(1)
       .single<Scheme>();
 
-    if (error || !data) return '';
+    if (error || !data) return { found: false, context: '' };
 
-    const parts: string[] = [];
-    parts.push(`Scheme: ${data.name}${data.name_hindi ? ` (${data.name_hindi})` : ''}`);
-    if (data.eligibility) parts.push(`Eligibility: ${data.eligibility}`);
-    if (data.documents) parts.push(`Documents needed: ${data.documents}`);
-    if (data.how_to_apply) parts.push(`How to apply: ${data.how_to_apply}`);
-    if (data.helpline) parts.push(`Helpline: ${data.helpline}`);
-    return parts.join('\n');
+    return { found: true, context: formatSchemeAnswer(data) };
   } catch {
-    return '';
+    return { found: false, context: '' };
   }
+}
+
+export interface SchemeSearchResult {
+  /** True when a scheme row matched the query. */
+  found: boolean;
+  /** The scheme's details, as context for the model. Empty when not found. */
+  context: string;
+}
+
+/** Formats one scheme row as context for the model. Helpline is always included when known. */
+export function formatSchemeAnswer(data: Scheme): string {
+  const parts: string[] = [];
+  parts.push(`Scheme: ${data.name}${data.name_hindi ? ` (${data.name_hindi})` : ''}`);
+  if (data.eligibility) parts.push(`Eligibility: ${data.eligibility}`);
+  if (data.documents) parts.push(`Documents needed: ${data.documents}`);
+  if (data.how_to_apply) parts.push(`How to apply: ${data.how_to_apply}`);
+  if (data.helpline) parts.push(`Helpline: ${data.helpline}`);
+  if (data.source_url) parts.push(`Source: ${data.source_url}`);
+  return parts.join('\n');
+}
+
+const SCHEME_QUESTION_WORDS = [
+  'pension', 'yojana', 'scheme', 'sarkari', 'sahayata', 'ayushman', 'pmjay',
+  'vayoshri', 'elder', 'helpline', 'bima', 'scss', 'apy', 'atal', 'legal aid',
+  'kanooni', 'widow', 'vidhwa', 'vridha', 'old age', 'budhapa', 'bpl',
+];
+
+/**
+ * True when the caller is asking about a government scheme or
+ * benefit. Used to decide the don't-know path: a scheme question
+ * with no matching scheme row must never be answered from model
+ * memory.
+ */
+export function isSchemeQuestion(text: string): boolean {
+  const lower = text.toLowerCase();
+  return SCHEME_QUESTION_WORDS.some((w) => lower.includes(w));
+}
+
+/**
+ * The don't-know answer, in the caller's language. Said plainly,
+ * with an offer of human help — never an invented answer.
+ */
+export function dontKnowMessage(language: string): string {
+  if (language === 'en') {
+    return "I don't have confirmed information about this. Shall I call a family member or someone who can help? Please say yes or no.";
+  }
+  return 'Iske baare mein mujhe pakka jaankari nahi hai. Kya main kisi parivar wale ya madad karne wale ko call karun? Haan ya na boliye.';
 }

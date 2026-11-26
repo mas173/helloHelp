@@ -1,5 +1,6 @@
 import { maskPhone } from '../config';
 import type { ReminderExtraction, Turn } from '../pipeline/llm';
+import type { Reminder } from '../db/client';
 
 // ─── State types ─────────────────────────────────────────────────────────────
 
@@ -32,6 +33,12 @@ export interface SessionState {
    * It is saved only on confirmation — never directly on extraction.
    */
   pendingReminder: ReminderExtraction | null;
+  /**
+   * Reminders matching a cancel request, waiting for the caller to
+   * pick one ("pehli wali", "dawai wali"). Null when no choice is
+   * pending.
+   */
+  pendingCancelMatches: Reminder[] | null;
   startedAt: Date;
   safetyFlag?: string;
   currentTtsPcmChunks: Buffer[];
@@ -58,6 +65,7 @@ class SessionManager {
       escalationOffered: false,
       escalationReason: null,
       pendingReminder: null,
+      pendingCancelMatches: null,
       startedAt: new Date(),
       currentTtsPcmChunks: [],
       isSpeaking: false,

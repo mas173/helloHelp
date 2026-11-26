@@ -11,6 +11,29 @@ import type { Turn } from '../pipeline/llm';
 
 export const END_KEYWORDS = ['bas', 'band karo', 'bye', 'goodbye', 'alvida'];
 export const REPEAT_KEYWORDS = ['repeat', 'dobara batao', 'dobara', 'phir se'];
+export const LIST_REMINDERS_KEYWORDS = [
+  'yaadein batao',
+  'yaad batao',
+  'reminders kya hain',
+  'reminder kya hain',
+  'mere reminders',
+  'meri reminders',
+  'reminder list',
+  'yaadein dikhao',
+  'reminders dikhao',
+  'kaun se reminders',
+  'kaunse reminders',
+  'reminders hain',
+  'yaadein kya hain',
+];
+export const CANCEL_REMINDERS_KEYWORDS = [
+  'cancel karo',
+  'cancel kar do',
+  'cancel',
+  'hatao',
+  'hatado',
+  'hata do',
+];
 export const SIMPLIFY_KEYWORDS = [
   'simple mein batao',
   'aasaan bhasha mein',
@@ -41,6 +64,32 @@ export function isRepeatRequest(text: string): boolean {
 
 export function isSimplifyRequest(text: string): boolean {
   return containsAnyWord(text, SIMPLIFY_KEYWORDS);
+}
+
+/**
+ * "meri yaadein batao" / "reminders kya hain" — the caller wants
+ * their pending reminders read back. A create request
+ * ("dawai yaad dilana") is not a list request.
+ */
+export function isListRemindersRequest(text: string): boolean {
+  const lower = text.toLowerCase();
+  if (lower.includes('dilana') || lower.includes('dila do') || lower.includes('set kar')) {
+    return false;
+  }
+  return containsAnyWord(text, LIST_REMINDERS_KEYWORDS);
+}
+
+/**
+ * "dawai wali yaad cancel karo" / "reminder cancel karo" — the
+ * caller wants a reminder cancelled. Needs a cancel word plus a
+ * reminder word (or a time), so a bare "cancel" as an answer to a
+ * confirmation is not mistaken for it.
+ */
+export function isCancelReminderRequest(text: string): boolean {
+  const lower = text.toLowerCase();
+  const hasCancel = containsAnyWord(text, CANCEL_REMINDERS_KEYWORDS);
+  if (!hasCancel) return false;
+  return lower.includes('reminder') || lower.includes('yaad') || /baje|baja|\d/.test(lower);
 }
 
 /** The most recent model answer in the call history, if any. */
