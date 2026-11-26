@@ -6,6 +6,7 @@ import {
 } from '@google/generative-ai';
 import { config } from '../config';
 import { createCallLogger } from '../logger';
+import { recordFailure } from '../observability/alerts';
 import { detectLanguageFromTranscript } from './language';
 import { supabase } from '../db/client';
 import type { Scheme } from '../db/client';
@@ -23,10 +24,17 @@ export interface ReminderExtraction {
   repeat: 'none' | 'daily' | 'weekly';
 }
 
+export interface TokenUsage {
+  inputTokens: number;
+  outputTokens: number;
+}
+
 export interface LlmResponse {
   text: string;
   reminderExtracted?: ReminderExtraction;
   language: string;
+  /** Gemini usage for this turn, when the API reported it. */
+  usage?: TokenUsage;
 }
 
 // ─── System Prompt ──────────────────────────────────────────────────────────
@@ -146,7 +154,20 @@ async function doGenerate(
   }
 
   const language = detectLanguage(responseText);
-  return { text: responseText, reminderExtracted, language };
+  // usageMetadata is how Gemini reports token counts; it is the
+  // input to per-call cost logging (Phase 5). Absent on older
+  // SDK responses — then usage is simply unknown, not zero.
+  const meta = response.usageMetadata as
+    | { promptTokenCount?: number; candidatesTokenCount?: number }
+    | undefined;
+  const usage =
+    meta && (meta.promptTokenCount !== undefined || meta.candidatesTokenCount !== undefined)
+      ? {
+          inputTokens: meta.promptTokenCount ?? 0,
+          outputTokens: meta.candidatesTokenCount ?? 0,
+        }
+      : undefined;
+  return { text: responseText, reminderExtracted, language, usage };
 }
 
 export async function generateResponse(
@@ -169,6 +190,7 @@ export async function generateResponse(
       return result;
     } catch (retryErr) {
       log.error({ msg: 'LLM retry failed', err: retryErr });
+      recordFailure('llm', callId ?? 'unknown', retryErr instanceof Error ? retryErr.message : 'LLM failed');
       throw retryErr;
     }
   }
@@ -181,11 +203,16 @@ export async function generateResponse(
  * returns the original answer, so the caller still hears a repeat
  * instead of an error.
  */
+export interface SimplifyResult {
+  text: string;
+  usage?: TokenUsage;
+}
+
 export async function simplifyLastAnswer(
   lastAnswer: string,
   language: string,
   callId?: string
-): Promise<string> {
+): Promise<SimplifyResult> {
   const log = createCallLogger(callId ?? 'unknown', '');
   const languageName =
     language === 'en' ? 'English' : language === 'hinglish' ? 'Hinglish' : 'Hindi';
@@ -197,10 +224,20 @@ export async function simplifyLastAnswer(
     const model = genAI.getGenerativeModel({ model: config.geminiModel });
     const result = await callWithTimeout(model.generateContent(prompt), 15_000);
     const text = result.response.text().trim();
-    return text || lastAnswer;
+    const meta = result.response.usageMetadata as
+      | { promptTokenCount?: number; candidatesTokenCount?: number }
+      | undefined;
+    const usage =
+      meta && (meta.promptTokenCount !== undefined || meta.candidatesTokenCount !== undefined)
+        ? {
+            inputTokens: meta.promptTokenCount ?? 0,
+            outputTokens: meta.candidatesTokenCount ?? 0,
+          }
+        : undefined;
+    return { text: text || lastAnswer, usage };
   } catch (err) {
     log.warn({ msg: 'Simplify failed, repeating original answer', err });
-    return lastAnswer;
+    return { text: lastAnswer };
   }
 }
 

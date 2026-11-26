@@ -39,7 +39,7 @@ import {
   listPendingReminders,
   matchRemindersForCancel,
 } from '../reminders/manage';
-import { generateResponse, searchSchemes, simplifyLastAnswer, dontKnowMessage, isSchemeQuestion, type ReminderExtraction } from '../pipeline/llm';
+import { generateResponse, searchSchemes, simplifyLastAnswer, dontKnowMessage, isSchemeQuestion, type ReminderExtraction, type TokenUsage } from '../pipeline/llm';
 import { answerInLanguage, findEverydayAnswer } from '../pipeline/everydayInfo';
 import {
   getLastModelAnswer,
@@ -62,6 +62,12 @@ import {
 } from './exotelProtocol';
 import { consumeExotelToken } from './exotelTokens';
 import { parseCallSetupResponse } from './exotelTransfer';
+import {
+  emptyUsage,
+  estimateCost,
+  pcmBytesToSeconds,
+  type CallUsage,
+} from '../pipeline/cost';
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
@@ -146,6 +152,16 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
   let sessionEndToken: string | null = null;
   let transferRequested = false;
   let sessionEndSent = false;
+
+  // Per-call usage for cost logging (Phase 5). Only successful
+  // provider calls count: a failed STT/TTS/LLM turn is not billed
+  // by the provider, and is not counted here either.
+  const callUsage: CallUsage = emptyUsage();
+
+  function addGeminiUsage(usage: TokenUsage): void {
+    callUsage.geminiInputTokens += usage.inputTokens;
+    callUsage.geminiOutputTokens += usage.outputTokens;
+  }
 
   /** Best-effort session_end, once per call, never delaying hang-up. */
   function sendSessionEndBestEffort(): void {
@@ -325,6 +341,8 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
         },
         callId
       );
+      // Only count TTS that actually synthesised (Phase 5 cost).
+      callUsage.ttsChars += text.length;
     } catch (err) {
       log.error({ msg: 'TTS speak error', err });
     }
@@ -402,6 +420,7 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
     const lastModelTurn = [...s.history].reverse().find(t => t.role === 'model');
     const summary = lastModelTurn?.text?.substring(0, 200) ?? '';
     const durationSeconds = Math.round((Date.now() - s.startedAt.getTime()) / 1000);
+    const cost = estimateCost(callUsage);
 
     try {
       await supabase.from('calls').insert({
@@ -412,9 +431,20 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
         language: s.language,
         safety_flag: s.safetyFlag ?? null,
         turn_count: s.history.filter(t => t.role === 'user').length,
-        transcript_turns: s.history.map(t => ({ role: t.role, text: t.text, ts: Date.now() })),
+        // Phase 5 privacy: full transcript_turns are no longer
+        // stored — the dashboard only ever shows the summary, and
+        // a transcript is sensitive data kept unnecessarily. Old
+        // rows keep their transcripts until the retention job
+        // clears them (see observability/retention.ts).
+        transcript_turns: [],
+        phone_masked: s.phoneMasked,
+        stt_seconds: Math.round(callUsage.sttSeconds * 100) / 100,
+        tts_chars: callUsage.ttsChars,
+        gemini_input_tokens: callUsage.geminiInputTokens,
+        gemini_output_tokens: callUsage.geminiOutputTokens,
+        cost_inr: cost.totalInr,
       });
-      log.info({ msg: 'Call saved to DB', durationSeconds });
+      log.info({ msg: 'Call saved to DB', durationSeconds, costInr: cost.totalInr });
     } catch (err) {
       log.error({ msg: 'Failed to save call to DB', err });
     }
@@ -489,6 +519,8 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
           callId,
           s.language as SessionLanguage
         );
+        // Only successful transcriptions count towards STT cost.
+        callUsage.sttSeconds += pcmBytesToSeconds(utterancePcm.length);
       } catch {
         await speak(ERROR_MSG);
         sessionManager.updateSession(callId, { state: 'listening' });
@@ -692,11 +724,12 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
             simplifySession.language,
             callId
           );
+          if (simplified.usage) addGeminiUsage(simplified.usage);
           const afterSimplify = sessionManager.getSession(callId)!;
           sessionManager.updateSession(callId, {
-            history: [...afterSimplify.history, { role: 'model' as const, text: simplified }].slice(-6),
+            history: [...afterSimplify.history, { role: 'model' as const, text: simplified.text }].slice(-6),
           });
-          await speak(simplified);
+          await speak(simplified.text);
           sessionManager.updateSession(callId, { state: 'listening' });
           processingUtterance = false;
           return;
@@ -930,6 +963,7 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
           contextNote,
           callId
         );
+        if (llmResponse.usage) addGeminiUsage(llmResponse.usage);
       } catch {
         await speak(ERROR_MSG);
         sessionManager.updateSession(callId, { state: 'listening' });

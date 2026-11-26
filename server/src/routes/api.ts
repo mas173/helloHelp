@@ -1,8 +1,20 @@
 import { Router, Request, Response } from 'express';
 import { supabase } from '../db/client';
+import { getFailureCounts, getRecentAlerts } from '../observability/alerts';
 import logger from '../logger';
 
 const router = Router();
+
+// GET /api/alerts — recent provider failures (STT / TTS / LLM …)
+// and counts per provider in the last 24h. In-memory only: a
+// restart clears the list, and the dashboard says so.
+router.get('/alerts', (_req: Request, res: Response) => {
+  res.json({
+    data: getRecentAlerts(50),
+    counts24h: getFailureCounts(24),
+    note: 'Alerts are kept in memory and clear on restart.',
+  });
+});
 
 // GET /api/reminders?status=pending&limit=50
 router.get('/reminders', async (req: Request, res: Response) => {
@@ -35,10 +47,11 @@ router.get('/calls', async (req: Request, res: Response) => {
   const safetyFlag = req.query['safety_flag'] as string | undefined;
   const limit = Math.min(parseInt(req.query['limit'] as string ?? '50', 10), 200);
 
-  // Never return raw transcripts
+  // Never return raw transcripts (transcript_turns is not selected,
+  // and new rows no longer store it — Phase 5).
   let query = supabase
     .from('calls')
-    .select('id, user_id, started_at, ended_at, duration_seconds, summary, language, safety_flag, turn_count, created_at')
+    .select('id, user_id, phone_masked, started_at, ended_at, duration_seconds, summary, language, safety_flag, turn_count, stt_seconds, tts_chars, gemini_input_tokens, gemini_output_tokens, cost_inr, created_at')
     .order('started_at', { ascending: false })
     .limit(limit);
 
