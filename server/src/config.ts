@@ -1,7 +1,16 @@
 import { z } from 'zod';
+import path from 'path';
 import dotenv from 'dotenv';
 
+// The README puts .env at the repo root, but `npm run dev` runs
+// from server/ — and a bare dotenv.config() only reads .env from
+// the working directory, so a root .env was silently ignored and
+// the server kept starting "without keys" even with real values
+// in it. Load both: server/.env first (existing behaviour), then
+// the repo-root .env as a fallback. dotenv never overrides a
+// variable that is already set, so the first file found wins.
 dotenv.config();
+dotenv.config({ path: path.resolve(__dirname, '../../.env') });
 
 const isTest = process.env.NODE_ENV === 'test' || Boolean(process.env.VITEST);
 
