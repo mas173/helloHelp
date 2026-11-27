@@ -60,7 +60,10 @@ async function doTranscribe(
   });
 
   if (!response.ok) {
-    throw new Error(`Sarvam STT HTTP ${response.status}: ${response.statusText}`);
+    const detail = await response.text().catch(() => '');
+    throw new Error(
+      `Sarvam STT HTTP ${response.status}: ${response.statusText}${detail ? ` - ${detail.slice(0, 200)}` : ''}`
+    );
   }
 
   const data = (await response.json()) as { transcript?: string; language_code?: string; confidence?: number };

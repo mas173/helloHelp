@@ -36,7 +36,15 @@ const SAMPLE_PROMPTS = [
 ]
 
 export const Demo: React.FC = () => {
-  const { phase, transcript, error, startCall: initHelloHelp, endCall: stopHelloHelp, handleWsMessage } = useHelloHelp()
+  const {
+    phase,
+    transcript,
+    error,
+    startCall: initHelloHelp,
+    endCall: stopHelloHelp,
+    failCall,
+    handleWsMessage,
+  } = useHelloHelp()
   const [demoPhone, setDemoPhone] = useState('+919876543210')
   const [missingProviders, setMissingProviders] = useState<string[]>([])
 
@@ -60,10 +68,11 @@ export const Demo: React.FC = () => {
   const handleStartCall = async () => {
     initHelloHelp()
     try {
-      await connectWebRTC(handleWsMessage)
+      await connectWebRTC(handleWsMessage, stopHelloHelp)
     } catch (err) {
+      const message = err instanceof Error ? err.message : 'Failed to start voice call'
       console.error('Failed to start demo call:', err)
-      stopHelloHelp()
+      failCall(message)
     }
   }
 

@@ -6,25 +6,40 @@ const TTS_URL = 'https://api.sarvam.ai/text-to-speech';
 const WAV_HEADER_BYTES = 44;
 
 async function doSynthesize(text: string, language: string): Promise<Buffer> {
+  const model = config.sarvamTtsModel;
+  const isLegacyModel = /^bulbul:v[12]\b/i.test(model);
+  const payload = isLegacyModel
+    ? {
+        inputs: [text],
+        target_language_code: language || 'hi-IN',
+        speaker: config.sarvamTtsSpeaker,
+        model,
+        speech_sample_rate: 8000,
+        enable_preprocessing: true,
+      }
+    : {
+        text,
+        target_language_code: language || 'hi-IN',
+        speaker: config.sarvamTtsSpeaker,
+        model,
+        speech_sample_rate: 8000,
+      };
+
   const response = await fetch(TTS_URL, {
     method: 'POST',
     headers: {
       'api-subscription-key': config.sarvamApiKey,
       'Content-Type': 'application/json',
     },
-    body: JSON.stringify({
-      inputs: [text],
-      target_language_code: language || 'hi-IN',
-      speaker: 'meera',
-      model: config.sarvamTtsModel,
-      sample_rate: 8000,
-      enable_preprocessing: true,
-    }),
+    body: JSON.stringify(payload),
     signal: AbortSignal.timeout(8_000),
   });
 
   if (!response.ok) {
-    throw new Error(`Sarvam TTS HTTP ${response.status}: ${response.statusText}`);
+    const detail = await response.text().catch(() => '');
+    throw new Error(
+      `Sarvam TTS HTTP ${response.status}: ${response.statusText}${detail ? ` - ${detail.slice(0, 200)}` : ''}`
+    );
   }
 
   const data = (await response.json()) as { audios?: string[] };

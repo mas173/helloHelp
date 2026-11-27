@@ -12,7 +12,7 @@ const outboundLog = logger.child({ component: 'exotel-outbound' });
  * Makes an outbound call via Exotel to deliver a reminder.
  */
 export async function makeOutboundCall(reminder: Reminder): Promise<void> {
-  const url = `https://${config.exotelSid}:${config.exotelToken}@${config.exotelSubdomain}/v1/Accounts/${config.exotelSid}/Calls/connect`;
+  const url = `https://${config.exotelApiKey}:${config.exotelToken}@${config.exotelSubdomain}/v1/Accounts/${config.exotelSid}/Calls/connect`;
 
   const params = new URLSearchParams({
     From: config.exotelCallerId,
@@ -61,7 +61,7 @@ export async function makeOutboundCall(reminder: Reminder): Promise<void> {
  * the honest no-contact message.
  */
 export async function makeEscalationCall(contact: ContactRow): Promise<string> {
-  const url = `https://${config.exotelSid}:${config.exotelToken}@${config.exotelSubdomain}/v1/Accounts/${config.exotelSid}/Calls/connect`;
+  const url = `https://${config.exotelApiKey}:${config.exotelToken}@${config.exotelSubdomain}/v1/Accounts/${config.exotelSid}/Calls/connect`;
 
   const params = new URLSearchParams({
     From: config.exotelCallerId,
