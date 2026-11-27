@@ -1,17 +1,45 @@
 import React, { useState, useEffect } from 'react'
-import { useHelloHelp } from '../hooks/useHelloHelp'
+import { Link } from 'react-router-dom'
+import { useHelloHelp, type CallPhase } from '../hooks/useHelloHelp'
 import { useWebRTC } from '../hooks/useWebRTC'
 import CallButton from '../components/CallButton'
 import WaveAnimation from '../components/WaveAnimation'
 import { Transcript } from '../components/Transcript'
 
+const PHASE_META: Record<CallPhase, { label: string; badgeClass: string }> = {
+  idle: { label: 'तैयार है • Ready to Call', badgeClass: 'hh-badge hh-badge-neutral' },
+  connecting: { label: 'जोड़ रहे हैं... • Connecting', badgeClass: 'hh-badge hh-badge-warning' },
+  greeting: { label: 'नमस्ते! • Greeting', badgeClass: 'hh-badge hh-badge-info' },
+  listening: { label: 'सुन रहा हूँ... बोलिए • Listening', badgeClass: 'hh-badge hh-badge-info' },
+  thinking: { label: 'सोच रहा हूँ... • Thinking', badgeClass: 'hh-badge hh-badge-warning' },
+  speaking: { label: 'बोल रहा हूँ... • Speaking', badgeClass: 'hh-badge hh-badge-brand' },
+  ended: { label: 'कॉल समाप्त • Call Ended', badgeClass: 'hh-badge hh-badge-neutral' },
+}
+
+const SAMPLE_PROMPTS = [
+  {
+    category: 'सरकारी योजना • Schemes',
+    text: '"वृद्धावस्था पेंशन का स्टेटस कैसे देखूं?"',
+  },
+  {
+    category: 'दवाई रिमाइंडर • Reminder',
+    text: '"आज रात 8 बजे दवाई याद दिलाना"',
+  },
+  {
+    category: 'धोखाधड़ी सुरक्षा • Scam Check',
+    text: '"बैंक से फोन आया है, कह रहे हैं KYC expire हो गया"',
+  },
+  {
+    category: 'सरल भाषा • Simplify',
+    text: '"थोड़ा आसान भाषा में समझाओ"',
+  },
+]
+
 export const Demo: React.FC = () => {
   const { phase, transcript, error, startCall: initHelloHelp, endCall: stopHelloHelp, handleWsMessage } = useHelloHelp()
   const [demoPhone, setDemoPhone] = useState('+919876543210')
-  // Providers configured on the server (from /health). When the app
-  // runs with no keys, the demo still loads and says so plainly
-  // instead of failing silently on the first call.
   const [missingProviders, setMissingProviders] = useState<string[]>([])
+
   useEffect(() => {
     fetch('/health')
       .then((r) => r.json())
@@ -21,10 +49,9 @@ export const Demo: React.FC = () => {
           setMissingProviders(Object.entries(providers).filter(([, ok]) => !ok).map(([name]) => name))
         }
       })
-      .catch(() => { /* health unreachable — the banner is best-effort */ })
+      .catch(() => { /* health unreachable — banner is best-effort */ })
   }, [])
 
-  // Construct WebSocket URL pointing to current host /ws/voice
   const wsProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
   const wsUrl = `${wsProtocol}//${window.location.host}/ws/voice?phone=${encodeURIComponent(demoPhone)}`
 
@@ -34,7 +61,7 @@ export const Demo: React.FC = () => {
     initHelloHelp()
     try {
       await connectWebRTC(handleWsMessage)
-    } catch (err: any) {
+    } catch (err) {
       console.error('Failed to start demo call:', err)
       stopHelloHelp()
     }
@@ -45,248 +72,187 @@ export const Demo: React.FC = () => {
     stopHelloHelp()
   }
 
-  const getPhaseHindi = () => {
-    switch (phase) {
-      case 'connecting': return 'जोड़ रहे हैं... (Connecting)'
-      case 'greeting': return 'नमस्ते! HelloHelp (Greeting)'
-      case 'listening': return 'सुन रहा हूँ... बोलिए (Listening)'
-      case 'thinking': return 'सोच रहा हूँ... (Thinking)'
-      case 'speaking': return 'बोल रहा हूँ... (Speaking)'
-      case 'ended': return 'कॉल समाप्त (Call Ended)'
-      default: return 'तैयार है (Ready to Call)'
-    }
-  }
+  const phaseMeta = PHASE_META[phase]
 
   return (
-    <div
-      style={{
-        minHeight: '100vh',
-        backgroundColor: '#f1f5f9',
-        fontFamily: 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
-        padding: '24px 16px',
-        display: 'flex',
-        flexDirection: 'column',
-        alignItems: 'center'
-      }}
-    >
-      <div
-        style={{
-          width: '100%',
-          maxWidth: '540px',
-          backgroundColor: '#ffffff',
-          borderRadius: '24px',
-          boxShadow: '0 10px 25px -5px rgba(0, 0, 0, 0.1), 0 8px 10px -6px rgba(0, 0, 0, 0.05)',
-          padding: '28px 24px',
-          display: 'flex',
-          flexDirection: 'column'
-        }}
-      >
-        {/* Header */}
-        {missingProviders.length > 0 && (
-          <div style={{ backgroundColor: '#fef3c7', color: '#92400e', padding: '10px 14px', borderRadius: '8px', marginBottom: '16px', fontSize: '0.85rem', textAlign: 'center' }}>
-            ⚠️ Running without keys — {missingProviders.join(', ')} not configured. Voice calls won't work until keys are set (see .env.example).
+    <main className="hh-container">
+      {missingProviders.length > 0 && (
+        <div className="hh-banner hh-banner-warning" style={{ marginBottom: 'var(--space-5)' }}>
+          <div>
+            <strong>Server running without full provider keys:</strong>{' '}
+            Missing <code>{missingProviders.join(', ')}</code>. Voice calls require keys in <code>.env</code> (see <code>.env.example</code>).
           </div>
-        )}
-        <div style={{ textAlign: 'center', marginBottom: '20px' }}>
-          <div style={{ fontSize: '2.5rem', marginBottom: '4px' }}>🎙️</div>
-          <h1
-            style={{
-              fontSize: '1.875rem',
-              fontWeight: 800,
-              color: '#0f172a',
-              margin: '0 0 4px 0'
-            }}
-          >
-            HelloHelp
-          </h1>
-          <div
-            style={{
-              fontSize: '1.15rem',
-              fontWeight: 600,
-              color: '#ea580c'
-            }}
-          >
-            बुजुर्गों के लिए आपका AI सहायक
-          </div>
-          <div
-            style={{
-              fontSize: '0.9rem',
-              color: '#64748b',
-              marginTop: '2px'
-            }}
-          >
-            Voice-Only Assistant for India • No Typing, No Apps
-          </div>
+          <span className="hh-badge hh-badge-warning">Demo Mode</span>
         </div>
+      )}
 
-        {/* Demo phone input */}
-        {phase === 'idle' && (
-          <div
-            style={{
-              marginBottom: '20px',
-              padding: '12px 16px',
-              backgroundColor: '#f8fafc',
-              borderRadius: '12px',
-              border: '1px solid #e2e8f0'
-            }}
-          >
-            <label
+      <div className="hh-demo-grid">
+        {/* Left column: Elderly-friendly Call Console */}
+        <section className="hh-card hh-card-pad" aria-label="Voice Call Console">
+          <div style={{ textAlign: 'center', marginBottom: 'var(--space-5)' }}>
+            <span className="hh-badge hh-badge-brand" style={{ marginBottom: 'var(--space-2)' }}>
+              One Call • Someone Listens • Someone Helps
+            </span>
+            <h1
               style={{
-                display: 'block',
-                fontSize: '0.85rem',
-                fontWeight: 600,
-                color: '#475569',
-                marginBottom: '6px'
+                margin: 0,
+                fontSize: 'var(--text-3xl)',
+                fontWeight: 800,
+                letterSpacing: '-0.02em',
+                color: 'var(--color-text)',
+                lineHeight: 'var(--leading-tight)',
               }}
             >
-              फोन नंबर (Demo Caller Phone Number):
-            </label>
-            <input
-              type="text"
-              value={demoPhone}
-              onChange={(e) => setDemoPhone(e.target.value)}
-              placeholder="+919876543210"
+              HelloHelp
+            </h1>
+            <p
               style={{
-                width: '100%',
-                padding: '10px 12px',
-                borderRadius: '8px',
-                border: '1px solid #cbd5e1',
-                fontSize: '1rem',
-                boxSizing: 'border-box'
+                margin: 'var(--space-1) 0 0 0',
+                fontSize: 'var(--text-lg)',
+                fontWeight: 600,
+                color: 'var(--color-brand)',
               }}
-            />
-            <div style={{ fontSize: '0.75rem', color: '#94a3b8', marginTop: '4px' }}>
-              Used for demonstration of reminder SMS & Outbound calls.
+            >
+              बुजुर्गों के लिए आपका AI सहायक
+            </p>
+            <p
+              style={{
+                margin: 'var(--space-1) 0 0 0',
+                fontSize: 'var(--text-sm)',
+                color: 'var(--color-text-muted)',
+              }}
+            >
+              Speak naturally in Hindi, Hinglish, or English — no typing or menus.
+            </p>
+          </div>
+
+          {/* Caller Phone Input (shown when idle or ended) */}
+          {(phase === 'idle' || phase === 'ended') && (
+            <div
+              style={{
+                marginBottom: 'var(--space-5)',
+                padding: 'var(--space-4)',
+                backgroundColor: 'var(--color-bg)',
+                borderRadius: 'var(--radius-lg)',
+                border: '1px solid var(--color-border)',
+              }}
+            >
+              <label htmlFor="demo-phone-input" className="hh-label">
+                फोन नंबर (Demo Caller Phone)
+              </label>
+              <input
+                id="demo-phone-input"
+                type="tel"
+                className="hh-input hh-mono"
+                value={demoPhone}
+                onChange={(e) => setDemoPhone(e.target.value)}
+                placeholder="+919876543210"
+              />
+              <div style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-muted)', marginTop: 'var(--space-1)' }}>
+                Used to scope voice reminders and trusted-contact escalation (stored masked in logs).
+              </div>
             </div>
+          )}
+
+          {/* Phase Badge */}
+          <div style={{ display: 'flex', justifyContent: 'center', marginBottom: 'var(--space-3)' }}>
+            <span className={phaseMeta.badgeClass} style={{ fontSize: 'var(--text-sm)', padding: '6px 14px' }}>
+              ● {phaseMeta.label}
+            </span>
           </div>
-        )}
 
-        {/* Status indicator badge */}
-        <div style={{ display: 'flex', justifyContent: 'center', marginBottom: '16px' }}>
-          <span
-            style={{
-              padding: '6px 16px',
-              borderRadius: '9999px',
-              fontSize: '0.95rem',
-              fontWeight: 600,
-              backgroundColor:
-                phase === 'listening'
-                  ? '#dbeafe'
-                  : phase === 'speaking'
-                  ? '#ffedd5'
-                  : phase === 'thinking'
-                  ? '#fef3c7'
-                  : '#f1f5f9',
-              color:
-                phase === 'listening'
-                  ? '#1d4ed8'
-                  : phase === 'speaking'
-                  ? '#c2410c'
-                  : phase === 'thinking'
-                  ? '#b45309'
-                  : '#475569',
-              transition: 'all 0.2s ease'
-            }}
-          >
-            ● {getPhaseHindi()}
-          </span>
-        </div>
+          {/* Waveform */}
+          <div style={{ display: 'flex', justifyContent: 'center', marginBottom: 'var(--space-4)' }}>
+            <WaveAnimation
+              isActive={phase === 'listening' || phase === 'speaking'}
+              color={phase === 'speaking' ? '#ea580c' : '#0284c7'}
+              analyserNode={analyserRef.current || undefined}
+            />
+          </div>
 
-        {/* Waveform visualization */}
-        <div style={{ display: 'flex', justifyContent: 'center', margin: '8px 0' }}>
-          <WaveAnimation
-            isActive={phase === 'listening' || phase === 'speaking'}
-            color={phase === 'speaking' ? '#ea580c' : '#0284c7'}
-            analyserNode={analyserRef.current || undefined}
-          />
-        </div>
+          {/* Primary Call Button */}
+          <div style={{ display: 'flex', justifyContent: 'center', padding: 'var(--space-2) 0 var(--space-4) 0' }}>
+            <CallButton phase={phase} onStart={handleStartCall} onEnd={handleEndCall} />
+          </div>
 
-        {/* Call button */}
-        <div style={{ display: 'flex', justifyContent: 'center', margin: '16px 0 24px 0' }}>
-          <CallButton
-            phase={phase}
-            onStart={handleStartCall}
-            onEnd={handleEndCall}
-          />
-        </div>
+          {error && (
+            <div className="hh-banner hh-banner-danger" role="alert" style={{ marginTop: 'var(--space-3)' }}>
+              <span>{error}</span>
+            </div>
+          )}
 
-        {/* Error notification */}
-        {error && (
           <div
             style={{
-              backgroundColor: '#fee2e2',
-              color: '#b91c1c',
-              padding: '12px 16px',
-              borderRadius: '12px',
-              marginBottom: '16px',
-              fontSize: '0.9rem',
-              textAlign: 'center'
+              marginTop: 'var(--space-5)',
+              paddingTop: 'var(--space-4)',
+              borderTop: '1px solid var(--color-border)',
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              gap: 'var(--space-3)',
+              flexWrap: 'wrap',
+              fontSize: 'var(--text-xs)',
+              color: 'var(--color-text-muted)',
             }}
           >
-            ⚠️ {error}
+            <span>Raw audio is never stored. Never share OTPs or PINs.</span>
+            <Link
+              to="/admin"
+              style={{
+                color: 'var(--color-primary)',
+                fontWeight: 600,
+                textDecoration: 'none',
+                fontSize: 'var(--text-sm)',
+              }}
+            >
+              Open Caregiver Portal →
+            </Link>
           </div>
-        )}
+        </section>
 
-        {/* Live Transcript */}
-        <Transcript entries={transcript} />
+        {/* Right column: Live Transcript & Elderly Prompt Suggestions */}
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-5)' }}>
+          <section className="hh-card hh-card-pad" aria-label="Live Conversation Transcript">
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 'var(--space-3)',
+                marginBottom: 'var(--space-4)',
+              }}
+            >
+              <div>
+                <h2 className="hh-section-title">Live Conversation</h2>
+                <p className="hh-muted" style={{ margin: '2px 0 0 0' }}>
+                  Real-time view of the spoken exchange
+                </p>
+              </div>
+              <span className="hh-badge hh-badge-neutral">8 kHz PCM • WebSocket</span>
+            </div>
+            <Transcript entries={transcript} />
+          </section>
 
-        {/* Elderly-friendly instructions */}
-        <div
-          style={{
-            marginTop: '16px',
-            padding: '16px',
-            backgroundColor: '#fffbeb',
-            borderRadius: '16px',
-            border: '1px solid #fef3c7'
-          }}
-        >
-          <div
-            style={{
-              fontSize: '0.9rem',
-              fontWeight: 700,
-              color: '#92400e',
-              marginBottom: '8px'
-            }}
-          >
-            💡 आप क्या पूछ सकते हैं (Things you can try saying):
-          </div>
-          <ul
-            style={{
-              margin: 0,
-              paddingLeft: '20px',
-              color: '#78350f',
-              fontSize: '0.875rem',
-              lineHeight: 1.6
-            }}
-          >
-            <li><strong>योजना (Schemes):</strong> "वृद्धावस्था पेंशन का स्टेटस कैसे देखूं?"</li>
-            <li><strong>दवाई याद दिलाना (Reminder):</strong> "आज रात 8 बजे दवाई याद दिलाना"</li>
-            <li><strong>धोखाधड़ी जांच (Scam Check):</strong> "बैंक से फोन आया है, कह रहे हैं KYC expire हो गया"</li>
-            <li><strong>सरल भाषा (Simplify):</strong> "थोड़ा आसान भाषा में समझाओ"</li>
-            <li><strong>समाप्त (End Call):</strong> "बस, धन्यवाद"</li>
-          </ul>
-        </div>
-
-        {/* Privacy & Safety footer */}
-        <div
-          style={{
-            marginTop: '24px',
-            borderTop: '1px solid #f1f5f9',
-            paddingTop: '16px',
-            textAlign: 'center',
-            fontSize: '0.8rem',
-            color: '#94a3b8'
-          }}
-        >
-          🔒 सुरक्षा व गोपनीयता: ऑडियो रिकॉर्डिंग सुरक्षित है। कोई व्यक्तिगत पासवर्ड या OTP कभी न बताएं।
-          <div style={{ marginTop: '4px' }}>
-            <a href="/admin" style={{ color: '#0284c7', textDecoration: 'none' }}>
-              Admin Dashboard (कॉल और रिमाइंडर्स) →
-            </a>
-          </div>
+          <section className="hh-card hh-card-pad" aria-label="Suggested Voice Prompts">
+            <div style={{ marginBottom: 'var(--space-4)' }}>
+              <h2 className="hh-section-title">आप क्या पूछ सकते हैं (Things to try saying)</h2>
+              <p className="hh-muted" style={{ margin: '2px 0 0 0' }}>
+                Example questions in Hindi, Hinglish, or English — say “बस, धन्यवाद” to end the call.
+              </p>
+            </div>
+            <div className="hh-prompt-list">
+              {SAMPLE_PROMPTS.map((item) => (
+                <div key={item.category} className="hh-prompt-item">
+                  <strong>{item.category}</strong>
+                  <span>{item.text}</span>
+                </div>
+              ))}
+            </div>
+          </section>
         </div>
       </div>
-    </div>
+    </main>
   )
 }
+
 export default Demo
