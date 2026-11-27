@@ -18,7 +18,7 @@ export const Transcript: React.FC<TranscriptProps> = ({ entries }) => {
     return new Date(date).toLocaleTimeString('en-IN', {
       hour: '2-digit',
       minute: '2-digit',
-      second: '2-digit'
+      second: '2-digit',
     })
   }
 
@@ -26,25 +26,24 @@ export const Transcript: React.FC<TranscriptProps> = ({ entries }) => {
     return (
       <div
         style={{
-          height: '240px',
+          minHeight: 280,
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'center',
-          backgroundColor: '#f8fafc',
-          borderRadius: '16px',
-          border: '2px dashed #cbd5e1',
-          color: '#64748b',
-          fontSize: '1.1rem',
+          backgroundColor: 'var(--color-bg)',
+          borderRadius: 'var(--radius-lg)',
+          border: '1px dashed var(--color-border-strong)',
+          color: 'var(--color-text-secondary)',
           textAlign: 'center',
-          padding: '20px',
-          margin: '20px 0'
+          padding: 'var(--space-6)',
         }}
       >
         <div>
-          <div style={{ fontSize: '2rem', marginBottom: '8px' }}>💬</div>
-          <div>बातचीत यहाँ दिखेगी...</div>
-          <div style={{ fontSize: '0.875rem', color: '#94a3b8', marginTop: '4px' }}>
-            (Live Hindi & English speech transcript will appear here)
+          <div style={{ fontSize: 'var(--text-lg)', fontWeight: 600, color: 'var(--color-text)' }}>
+            बातचीत यहाँ दिखेगी
+          </div>
+          <div style={{ fontSize: 'var(--text-sm)', color: 'var(--color-text-muted)', marginTop: 'var(--space-1)' }}>
+            Live Hindi, Hinglish, and English conversation transcript will appear here once a call starts.
           </div>
         </div>
       </div>
@@ -55,16 +54,15 @@ export const Transcript: React.FC<TranscriptProps> = ({ entries }) => {
     <div
       ref={containerRef}
       style={{
-        maxHeight: '360px',
+        height: 340,
         overflowY: 'auto',
-        padding: '16px',
-        backgroundColor: '#f8fafc',
-        borderRadius: '16px',
-        border: '1px solid #e2e8f0',
-        margin: '20px 0',
+        padding: 'var(--space-4)',
+        backgroundColor: 'var(--color-bg)',
+        borderRadius: 'var(--radius-lg)',
+        border: '1px solid var(--color-border)',
         display: 'flex',
         flexDirection: 'column',
-        gap: '12px'
+        gap: 'var(--space-3)',
       }}
     >
       {entries.map((entry) => {
@@ -77,31 +75,31 @@ export const Transcript: React.FC<TranscriptProps> = ({ entries }) => {
               display: 'flex',
               flexDirection: 'column',
               alignItems: isUser ? 'flex-end' : 'flex-start',
-              width: '100%'
+              width: '100%',
             }}
           >
             <div
               style={{
-                fontSize: '0.75rem',
+                fontSize: 'var(--text-xs)',
                 fontWeight: 600,
-                color: isUser ? '#0284c7' : '#ea580c',
-                marginBottom: '2px',
-                padding: '0 6px'
+                color: isUser ? 'var(--color-primary-text)' : 'var(--color-brand-text)',
+                marginBottom: 'var(--space-1)',
+                padding: '0 4px',
               }}
             >
-              {isUser ? '👤 आप (You):' : '🎙️ HelloHelp:'}
+              {isUser ? 'आप (You)' : 'HelloHelp'}
             </div>
             <div
               style={{
                 maxWidth: '85%',
-                padding: '12px 16px',
+                padding: 'var(--space-3) var(--space-4)',
                 borderRadius: isUser ? '16px 16px 4px 16px' : '16px 16px 16px 4px',
-                backgroundColor: isUser ? '#e0f2fe' : '#ffedd5',
-                color: isUser ? '#0369a1' : '#9a3412',
-                fontSize: '1.05rem',
-                lineHeight: 1.5,
-                boxShadow: '0 1px 3px rgba(0,0,0,0.05)',
-                wordBreak: 'break-word'
+                backgroundColor: isUser ? 'var(--color-primary-soft)' : 'var(--color-brand-soft)',
+                color: 'var(--color-text)',
+                fontSize: 'var(--text-base)',
+                lineHeight: 'var(--leading-normal)',
+                boxShadow: 'var(--shadow-xs)',
+                wordBreak: 'break-word',
               }}
             >
               {entry.text}
@@ -109,21 +107,22 @@ export const Transcript: React.FC<TranscriptProps> = ({ entries }) => {
                 <span
                   style={{
                     display: 'inline-block',
-                    width: '6px',
-                    height: '14px',
+                    width: 6,
+                    height: 15,
                     backgroundColor: 'currentColor',
-                    marginLeft: '4px',
-                    animation: 'blink 1s infinite'
+                    marginLeft: 5,
+                    verticalAlign: 'text-bottom',
+                    animation: 'blink 1s infinite',
                   }}
                 />
               )}
             </div>
             <div
               style={{
-                fontSize: '0.7rem',
-                color: '#94a3b8',
-                marginTop: '3px',
-                padding: '0 6px'
+                fontSize: 'var(--text-xs)',
+                color: 'var(--color-text-muted)',
+                marginTop: 'var(--space-1)',
+                padding: '0 4px',
               }}
             >
               {formatTime(entry.timestamp)}
@@ -134,4 +133,5 @@ export const Transcript: React.FC<TranscriptProps> = ({ entries }) => {
     </div>
   )
 }
+
 export default Transcript

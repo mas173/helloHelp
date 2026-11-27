@@ -60,19 +60,25 @@ async function doTranscribe(
   });
 
   if (!response.ok) {
-    throw new Error(`Sarvam STT HTTP ${response.status}: ${response.statusText}`);
+    const detail = await response.text().catch(() => '');
+    throw new Error(
+      `Sarvam STT HTTP ${response.status}: ${response.statusText}${detail ? ` - ${detail.slice(0, 200)}` : ''}`
+    );
   }
 
   const data = (await response.json()) as { transcript?: string; language_code?: string; confidence?: number };
-  const transcript = data.transcript || '';
+  const transcript = (data.transcript || '').trim();
   // Sarvam returns a provider code ('hi-IN'); normalise it to a
   // session language ('hi') so the caller-facing code never has to
   // guess what 'hi-IN' means. Unknown codes stay 'unknown'.
   const language = normalizeSttLanguage(data.language_code || '');
-  const confidence = data.confidence || 0;
-
-  const wordCount = transcript.trim().split(/\s+/).filter(Boolean).length;
-  const lowConfidence = confidence < 0.6 || wordCount < 2;
+  const wordCount = transcript.split(/\s+/).filter(Boolean).length;
+  // Sarvam Saaras REST responses may omit `confidence`. When omitted on a
+  // non-empty transcript, treat it as confident (0.85) so valid speech isn't
+  // rejected as lowConfidence, and allow 1-word confirmations ("haan", "yes", "bye").
+  const hasConfidence = typeof data.confidence === 'number';
+  const confidence = hasConfidence ? data.confidence! : transcript.length > 0 ? 0.85 : 0;
+  const lowConfidence = wordCount === 0 || (hasConfidence && confidence < 0.6);
 
   return { transcript, confidence, language, wordCount, lowConfidence };
 }

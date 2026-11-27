@@ -21,7 +21,6 @@ export default function WaveAnimation({ isActive, color, analyserNode }: WaveAni
     ctx.clearRect(0, 0, width, height)
 
     if (isActive && analyserNode) {
-      // Real audio waveform
       const bufferLength = analyserNode.frequencyBinCount
       const dataArray = new Uint8Array(bufferLength)
       analyserNode.getByteTimeDomainData(dataArray)
@@ -45,14 +44,13 @@ export default function WaveAnimation({ isActive, color, analyserNode }: WaveAni
       ctx.lineTo(width, height / 2)
       ctx.stroke()
     } else if (isActive) {
-      // Gentle sine wave animation
       ctx.beginPath()
       ctx.strokeStyle = color
       ctx.lineWidth = 2.5
       ctx.lineJoin = 'round'
 
       phaseRef.current += 0.06
-      const amplitude = 18
+      const amplitude = 16
       const frequency = 0.025
 
       for (let x = 0; x <= width; x++) {
@@ -62,13 +60,14 @@ export default function WaveAnimation({ isActive, color, analyserNode }: WaveAni
       }
       ctx.stroke()
     } else {
-      // Idle flat line
       ctx.beginPath()
-      ctx.strokeStyle = '#ccc'
+      ctx.strokeStyle = '#cbd5e1'
       ctx.lineWidth = 2
+      ctx.setLineDash([4, 4])
       ctx.moveTo(0, height / 2)
       ctx.lineTo(width, height / 2)
       ctx.stroke()
+      ctx.setLineDash([])
     }
 
     rafRef.current = requestAnimationFrame(draw)
@@ -84,9 +83,16 @@ export default function WaveAnimation({ isActive, color, analyserNode }: WaveAni
   return (
     <canvas
       ref={canvasRef}
-      width={300}
-      height={80}
-      style={{ display: 'block', borderRadius: 8, background: 'transparent' }}
+      width={340}
+      height={72}
+      style={{
+        display: 'block',
+        width: '100%',
+        maxWidth: 340,
+        height: 72,
+        borderRadius: 'var(--radius-md)',
+        background: 'transparent',
+      }}
       aria-hidden="true"
     />
   )

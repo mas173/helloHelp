@@ -1,6 +1,6 @@
 import WebSocket from 'ws';
 import { IncomingMessage } from 'http';
-import { sessionManager } from './sessionManager';
+import { sessionManager, type SessionState, type SessionStatus } from './sessionManager';
 import { transcribeAudio } from '../pipeline/stt';
 import { synthesize, synthesizeStream } from '../pipeline/tts';
 import {
@@ -190,6 +190,16 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
 
   // ── Helpers ──
 
+  function sendDemoEvent(payload: Record<string, unknown>): void {
+    if (exotelMode || ws.readyState !== WebSocket.OPEN) return;
+    ws.send(JSON.stringify(payload));
+  }
+
+  function setSessionState(state: SessionStatus, extra?: Partial<SessionState>): void {
+    sessionManager.updateSession(callId, { state, ...extra });
+    sendDemoEvent({ type: 'state', state });
+  }
+
   function resetSilenceTimers() {
     if (endOfSpeechTimer) {
       clearTimeout(endOfSpeechTimer);
@@ -315,7 +325,7 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
       sessionManager.updateSession(callId, { state: 'greeting' });
       await speak(GREETING);
       sendExotelMark(GREETING_MARK_NAME);
-      sessionManager.updateSession(callId, { state: 'listening' });
+      setSessionState('listening');
       startAbsoluteSilenceTimer();
     } catch (err) {
       log.error({ msg: 'Greeting failed', err });
@@ -326,8 +336,9 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
     const s = sessionManager.getSession(callId);
     if (!s || s.state === 'ended') return;
 
-    sessionManager.updateSession(callId, { state: 'speaking', isSpeaking: true });
+    setSessionState('speaking', { isSpeaking: true });
     bargeIn = false;
+    sendDemoEvent({ type: 'transcript', speaker: 'assistant', text, isFinal: true });
 
     const sentences = splitIntoSentences(text);
     try {
@@ -345,10 +356,14 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
       callUsage.ttsChars += text.length;
     } catch (err) {
       log.error({ msg: 'TTS speak error', err });
+      sendDemoEvent({
+        type: 'error',
+        message: err instanceof Error ? err.message : 'TTS synthesis failed',
+      });
     }
 
     if (!bargeIn) {
-      sessionManager.updateSession(callId, { state: 'listening', isSpeaking: false });
+      setSessionState('listening', { isSpeaking: false });
     } else {
       sessionManager.updateSession(callId, { isSpeaking: false });
     }
@@ -357,7 +372,8 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
   async function speakAndMaybeEnd(text: string, end = false): Promise<void> {
     await speak(text);
     if (end) {
-      sessionManager.updateSession(callId, { state: 'ended' });
+      setSessionState('ended');
+      sendDemoEvent({ type: 'end' });
       ws.close();
     }
   }
@@ -423,7 +439,7 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
     const cost = estimateCost(callUsage);
 
     try {
-      await supabase.from('calls').insert({
+      const { error } = await supabase.from('calls').insert({
         started_at: s.startedAt.toISOString(),
         ended_at: new Date().toISOString(),
         duration_seconds: durationSeconds,
@@ -444,7 +460,11 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
         gemini_output_tokens: callUsage.geminiOutputTokens,
         cost_inr: cost.totalInr,
       });
-      log.info({ msg: 'Call saved to DB', durationSeconds, costInr: cost.totalInr });
+      if (error) {
+        log.error({ msg: 'Failed to save call to DB', err: error });
+      } else {
+        log.info({ msg: 'Call saved to DB', durationSeconds, costInr: cost.totalInr });
+      }
     } catch (err) {
       log.error({ msg: 'Failed to save call to DB', err });
     }
@@ -472,7 +492,7 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
     }
 
     try {
-      await supabase.from('reminders').insert({
+      const { error } = await supabase.from('reminders').insert({
         phone_masked: phoneMasked,
         phone_raw: phoneRaw,
         task,
@@ -481,6 +501,10 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
         status: 'pending',
         attempts: 0,
       });
+      if (error) {
+        log.error({ msg: 'Failed to save reminder', err: error });
+        return false;
+      }
       log.info({ msg: 'Reminder saved', task, remindAtUtc, repeat });
       return true;
     } catch (dbErr) {
@@ -499,13 +523,13 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
       return;
     }
 
-    sessionManager.updateSession(callId, { state: 'thinking' });
+    setSessionState('thinking');
 
     try {
       // 1. Safety check on raw audio length guard
       if (utterancePcm.length < 400) {
         // Too short — ignore
-        sessionManager.updateSession(callId, { state: 'listening' });
+        setSessionState('listening');
         processingUtterance = false;
         return;
       }
@@ -521,14 +545,21 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
         );
         // Only successful transcriptions count towards STT cost.
         callUsage.sttSeconds += pcmBytesToSeconds(utterancePcm.length);
-      } catch {
+      } catch (err) {
+        sendDemoEvent({
+          type: 'error',
+          message: err instanceof Error ? err.message : 'Speech recognition failed',
+        });
         await speak(ERROR_MSG);
-        sessionManager.updateSession(callId, { state: 'listening' });
+        setSessionState('listening');
         processingUtterance = false;
         return;
       }
 
       const transcript = sttResult.transcript.trim();
+      if (transcript) {
+        sendDemoEvent({ type: 'transcript', speaker: 'user', text: transcript, isFinal: true });
+      }
 
       // 3. Safety check on transcript
       if (transcript) {
@@ -545,14 +576,14 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
           });
           await speak(safety.response ?? GOODBYE);
           await speak(EMERGENCY_OFFER_PROMPT);
-          sessionManager.updateSession(callId, { state: 'listening' });
+          setSessionState('listening');
           processingUtterance = false;
           return;
         }
         if (safety.action !== 'pass' && safety.action !== 'medicine_disclaimer') {
           sessionManager.updateSession(callId, { safetyFlag: safety.action });
           await speak(safety.response ?? '');
-          sessionManager.updateSession(callId, { state: 'listening' });
+          setSessionState('listening');
           processingUtterance = false;
           return;
         }
@@ -574,7 +605,7 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
         } else {
           await speak(getClarificationPrompt(retries) ?? '');
         }
-        sessionManager.updateSession(callId, { state: 'listening' });
+        setSessionState('listening');
         processingUtterance = false;
         return;
       }
@@ -597,7 +628,7 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
           });
           log.info({ msg: 'Language chosen by caller', language: chosen });
           await speak(chosen === 'en' ? LANGUAGE_ACK_EN : LANGUAGE_ACK_HI);
-          sessionManager.updateSession(callId, { state: 'listening' });
+          setSessionState('listening');
           processingUtterance = false;
           return;
         }
@@ -624,7 +655,7 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
         sessionManager.updateSession(callId, { languageAsked: true });
         log.info({ msg: 'Language uncertain, asking caller once', sttLanguage, transcriptLanguage });
         await speak(LANGUAGE_ASK_PROMPT);
-        sessionManager.updateSession(callId, { state: 'listening' });
+        setSessionState('listening');
         processingUtterance = false;
         return;
       } else {
@@ -693,7 +724,7 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
             return;
           }
           await speak(ESCALATION_DECLINED_MESSAGE);
-          sessionManager.updateSession(callId, { state: 'listening' });
+          setSessionState('listening');
           processingUtterance = false;
           return;
         }
@@ -730,7 +761,7 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
             history: [...afterSimplify.history, { role: 'model' as const, text: simplified.text }].slice(-6),
           });
           await speak(simplified.text);
-          sessionManager.updateSession(callId, { state: 'listening' });
+          setSessionState('listening');
           processingUtterance = false;
           return;
         }
@@ -747,7 +778,7 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
         } else {
           await speak(GREETING);
         }
-        sessionManager.updateSession(callId, { state: 'listening' });
+        setSessionState('listening');
         processingUtterance = false;
         return;
       }
@@ -777,7 +808,7 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
             history: [...afterSave.history, { role: 'model' as const, text: message }].slice(-6),
           });
           await speak(message);
-          sessionManager.updateSession(callId, { state: 'listening' });
+          setSessionState('listening');
           processingUtterance = false;
           return;
         }
@@ -790,7 +821,7 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
             history: [...afterReject.history, { role: 'model' as const, text: message }].slice(-6),
           });
           await speak(message);
-          sessionManager.updateSession(callId, { state: 'listening' });
+          setSessionState('listening');
           processingUtterance = false;
           return;
         }
@@ -799,7 +830,7 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
         await speak(
           formatReminderConfirmation(pending.task, pending.timeIst, pending.repeat, remSession.language)
         );
-        sessionManager.updateSession(callId, { state: 'listening' });
+        setSessionState('listening');
         processingUtterance = false;
         return;
       }
@@ -826,7 +857,7 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
             history: [...afterCancel.history, { role: 'model' as const, text: message }].slice(-6),
           });
           await speak(message);
-          sessionManager.updateSession(callId, { state: 'listening' });
+          setSessionState('listening');
           processingUtterance = false;
           return;
         }
@@ -837,7 +868,7 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
             ' ' +
             (cancelSession.language === 'en' ? REMINDER_WHICH_ONE_EN : REMINDER_WHICH_ONE_HI)
         );
-        sessionManager.updateSession(callId, { state: 'listening' });
+        setSessionState('listening');
         processingUtterance = false;
         return;
       }
@@ -854,7 +885,7 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
           history: [...afterList.history, { role: 'model' as const, text: message }].slice(-6),
         });
         await speak(message);
-        sessionManager.updateSession(callId, { state: 'listening' });
+        setSessionState('listening');
         processingUtterance = false;
         return;
       }
@@ -870,7 +901,7 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
           const message =
             cancelReqSession.language === 'en' ? REMINDER_NO_MATCH_EN : REMINDER_NO_MATCH_HI;
           await speak(message);
-          sessionManager.updateSession(callId, { state: 'listening' });
+          setSessionState('listening');
           processingUtterance = false;
           return;
         }
@@ -886,7 +917,7 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
             history: [...afterCancel.history, { role: 'model' as const, text: message }].slice(-6),
           });
           await speak(message);
-          sessionManager.updateSession(callId, { state: 'listening' });
+          setSessionState('listening');
           processingUtterance = false;
           return;
         }
@@ -896,7 +927,7 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
             ' ' +
             (cancelReqSession.language === 'en' ? REMINDER_WHICH_ONE_EN : REMINDER_WHICH_ONE_HI)
         );
-        sessionManager.updateSession(callId, { state: 'listening' });
+        setSessionState('listening');
         processingUtterance = false;
         return;
       }
@@ -926,7 +957,7 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
             history: [...everydaySession.history, { role: 'model' as const, text: message }].slice(-6),
           });
           await speak(message);
-          sessionManager.updateSession(callId, { state: 'listening' });
+          setSessionState('listening');
           processingUtterance = false;
           return;
         }
@@ -940,7 +971,7 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
             history: [...dontKnowSession.history, { role: 'model' as const, text: message }].slice(-6),
           });
           await speak(message);
-          sessionManager.updateSession(callId, { state: 'listening' });
+          setSessionState('listening');
           processingUtterance = false;
           return;
         }
@@ -964,9 +995,13 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
           callId
         );
         if (llmResponse.usage) addGeminiUsage(llmResponse.usage);
-      } catch {
+      } catch (err) {
+        sendDemoEvent({
+          type: 'error',
+          message: err instanceof Error ? err.message : 'Assistant response failed',
+        });
         await speak(ERROR_MSG);
-        sessionManager.updateSession(callId, { state: 'listening' });
+        setSessionState('listening');
         processingUtterance = false;
         return;
       }
@@ -1006,20 +1041,20 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
           history: [...finalS.history, { role: 'model' as const, text: confirmation }].slice(-6),
         });
         await speak(confirmation);
-        sessionManager.updateSession(callId, { state: 'listening' });
+        setSessionState('listening');
         processingUtterance = false;
         return;
       }
 
       // 15. Stream TTS response
       await speak(responseText);
-      sessionManager.updateSession(callId, { state: 'listening' });
+      setSessionState('listening');
     } catch (err) {
       log.error({ msg: 'processUtterance error', err });
       try {
         await speak(ERROR_MSG);
       } catch {}
-      sessionManager.updateSession(callId, { state: 'listening' });
+      setSessionState('listening');
     } finally {
       processingUtterance = false;
     }
@@ -1033,9 +1068,9 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
   if (!exotelMode) {
     (async () => {
       try {
-        sessionManager.updateSession(callId, { state: 'greeting' });
+        setSessionState('greeting');
         await speak(GREETING);
-        sessionManager.updateSession(callId, { state: 'listening' });
+        setSessionState('listening');
         startAbsoluteSilenceTimer();
       } catch (err) {
         log.error({ msg: 'Greeting failed', err });
@@ -1058,7 +1093,8 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
     if (rms > SILENCE_THRESHOLD && s.state === 'speaking') {
       bargeIn = true;
       sendExotelClear();
-      sessionManager.updateSession(callId, { state: 'listening', isSpeaking: false });
+      sendDemoEvent({ type: 'barge_in' });
+      setSessionState('listening', { isSpeaking: false });
     }
 
     audioBuffer = Buffer.concat([audioBuffer, chunk]);
