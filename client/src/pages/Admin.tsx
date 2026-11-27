@@ -131,7 +131,9 @@ export const Admin: React.FC = () => {
 
       const firstFailed = [callsRes, remindersRes, contactsRes, alertsRes].find((r) => !r.ok)
       if (firstFailed) {
-        throw new Error(`HTTP ${firstFailed.status}: ${firstFailed.statusText}`)
+        const body = await firstFailed.json().catch(() => ({})) as { message?: string; error?: string }
+        const detail = body.message || body.error || firstFailed.statusText
+        throw new Error(`HTTP ${firstFailed.status}: ${detail}`)
       }
 
       const [callsData, remindersData, contactsData, alertsData] = await Promise.all([
@@ -462,7 +464,7 @@ export const Admin: React.FC = () => {
       {error && (
         <div className="hh-banner hh-banner-danger" role="alert" style={{ marginBottom: 'var(--space-4)' }}>
           <span>
-            <strong>Request failed:</strong> {error}. Verify your <code>API_KEY</code> and database configuration.
+            <strong>Request failed:</strong> {error}
           </span>
           <button type="button" className="hh-btn hh-btn-secondary" style={{ minHeight: 30, padding: '2px 10px' }} onClick={() => setError(null)}>
             Dismiss

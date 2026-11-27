@@ -135,6 +135,7 @@ export function useWebRTC(wsUrl: string): WebRTCControls {
       const ws = new WebSocket(wsUrl)
       wsRef.current = ws
       ws.binaryType = 'arraybuffer'
+      let startupAborted = false
 
       ws.onopen = () => setIsConnected(true)
       ws.onclose = () => {
@@ -144,7 +145,9 @@ export function useWebRTC(wsUrl: string): WebRTCControls {
         if (wsRef.current === ws) {
           wsRef.current = null
         }
-        onClose?.()
+        if (!startupAborted) {
+          onClose?.()
+        }
       }
       ws.onerror = (err) => console.error('WebSocket error:', err)
 
@@ -167,6 +170,8 @@ export function useWebRTC(wsUrl: string): WebRTCControls {
       // Wait for WS to open (with timeout)
       await new Promise<void>((resolve, reject) => {
         const timer = setTimeout(() => {
+          startupAborted = true
+          ws.close()
           reject(new Error('Could not connect to voice server (timeout). Make sure the server is running.'))
         }, 10000)
         ws.addEventListener(
@@ -181,6 +186,7 @@ export function useWebRTC(wsUrl: string): WebRTCControls {
           'error',
           () => {
             clearTimeout(timer)
+            startupAborted = true
             reject(new Error('WebSocket connection failed. Ensure the HelloHelp server is running on this host.'))
           },
           { once: true }
@@ -248,9 +254,18 @@ export function useWebRTC(wsUrl: string): WebRTCControls {
 
         setIsListening(true)
       } catch (err) {
+        startupAborted = true
         cleanupAudio()
         if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
           ws.close()
+        }
+        if (err instanceof DOMException && err.name === 'NotAllowedError') {
+          throw new Error(
+            'Microphone permission denied. Allow microphone access in your browser address bar / site settings and Windows Privacy settings, then try again.'
+          )
+        }
+        if (err instanceof DOMException && err.name === 'NotFoundError') {
+          throw new Error('No microphone found. Please connect or enable a microphone and try again.')
         }
         throw err
       }

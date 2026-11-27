@@ -439,7 +439,7 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
     const cost = estimateCost(callUsage);
 
     try {
-      await supabase.from('calls').insert({
+      const { error } = await supabase.from('calls').insert({
         started_at: s.startedAt.toISOString(),
         ended_at: new Date().toISOString(),
         duration_seconds: durationSeconds,
@@ -460,7 +460,11 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
         gemini_output_tokens: callUsage.geminiOutputTokens,
         cost_inr: cost.totalInr,
       });
-      log.info({ msg: 'Call saved to DB', durationSeconds, costInr: cost.totalInr });
+      if (error) {
+        log.error({ msg: 'Failed to save call to DB', err: error });
+      } else {
+        log.info({ msg: 'Call saved to DB', durationSeconds, costInr: cost.totalInr });
+      }
     } catch (err) {
       log.error({ msg: 'Failed to save call to DB', err });
     }
@@ -488,7 +492,7 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
     }
 
     try {
-      await supabase.from('reminders').insert({
+      const { error } = await supabase.from('reminders').insert({
         phone_masked: phoneMasked,
         phone_raw: phoneRaw,
         task,
@@ -497,6 +501,10 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
         status: 'pending',
         attempts: 0,
       });
+      if (error) {
+        log.error({ msg: 'Failed to save reminder', err: error });
+        return false;
+      }
       log.info({ msg: 'Reminder saved', task, remindAtUtc, repeat });
       return true;
     } catch (dbErr) {
