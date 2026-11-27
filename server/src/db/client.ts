@@ -1,12 +1,24 @@
 import { createClient } from '@supabase/supabase-js';
 import { config } from '../config';
 
-export const supabase = createClient(config.supabaseUrl, config.supabaseServiceKey, {
-  auth: {
-    autoRefreshToken: false,
-    persistSession: false,
-  },
-});
+// Supabase is optional at startup (the app must start with no
+// keys). createClient throws on an empty URL, so an unconfigured
+// install gets a placeholder client whose queries fail at call
+// time — the API routes already return 500 on a DB error —
+// instead of crashing the import. Check `supabaseConfigured`
+// (or /health) to tell a missing key from a real outage.
+export const supabaseConfigured = config.providers.supabase;
+
+export const supabase = createClient(
+  config.supabaseUrl || 'https://placeholder.supabase.co',
+  config.supabaseServiceKey || 'placeholder-key',
+  {
+    auth: {
+      autoRefreshToken: false,
+      persistSession: false,
+    },
+  }
+);
 
 // ─── Typed DB Row Interfaces ───────────────────────────────────────────────
 

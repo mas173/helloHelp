@@ -1,4 +1,4 @@
-import React, { useState } from 'react'
+import React, { useState, useEffect } from 'react'
 import { useHelloHelp } from '../hooks/useHelloHelp'
 import { useWebRTC } from '../hooks/useWebRTC'
 import CallButton from '../components/CallButton'
@@ -8,6 +8,21 @@ import { Transcript } from '../components/Transcript'
 export const Demo: React.FC = () => {
   const { phase, transcript, error, startCall: initHelloHelp, endCall: stopHelloHelp, handleWsMessage } = useHelloHelp()
   const [demoPhone, setDemoPhone] = useState('+919876543210')
+  // Providers configured on the server (from /health). When the app
+  // runs with no keys, the demo still loads and says so plainly
+  // instead of failing silently on the first call.
+  const [missingProviders, setMissingProviders] = useState<string[]>([])
+  useEffect(() => {
+    fetch('/health')
+      .then((r) => r.json())
+      .then((data) => {
+        const providers = data.providers as Record<string, boolean> | undefined
+        if (providers) {
+          setMissingProviders(Object.entries(providers).filter(([, ok]) => !ok).map(([name]) => name))
+        }
+      })
+      .catch(() => { /* health unreachable — the banner is best-effort */ })
+  }, [])
 
   // Construct WebSocket URL pointing to current host /ws/voice
   const wsProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
@@ -67,6 +82,11 @@ export const Demo: React.FC = () => {
         }}
       >
         {/* Header */}
+        {missingProviders.length > 0 && (
+          <div style={{ backgroundColor: '#fef3c7', color: '#92400e', padding: '10px 14px', borderRadius: '8px', marginBottom: '16px', fontSize: '0.85rem', textAlign: 'center' }}>
+            ⚠️ Running without keys — {missingProviders.join(', ')} not configured. Voice calls won't work until keys are set (see .env.example).
+          </div>
+        )}
         <div style={{ textAlign: 'center', marginBottom: '20px' }}>
           <div style={{ fontSize: '2.5rem', marginBottom: '4px' }}>🎙️</div>
           <h1
