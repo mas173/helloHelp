@@ -12,8 +12,10 @@ describe('isEndRequest', () => {
     expect(isEndRequest('bye')).toBe(true)
     expect(isEndRequest('band karo')).toBe(true)
   })
-  it('does not end on ordinary questions', () => {
+  it('does not end on ordinary questions or words containing "bas"', () => {
     expect(isEndRequest('mujhe pension chahiye')).toBe(false)
+    expect(isEndRequest('tell me basic banking details')).toBe(false)
+    expect(isEndRequest('based on this what should I do')).toBe(false)
   })
 })
 
@@ -40,6 +42,7 @@ describe('isSimplifyRequest', () => {
   it('does not simplify ordinary questions', () => {
     expect(isSimplifyRequest('mujhe pension chahiye')).toBe(false)
     expect(isSimplifyRequest('dobara batao')).toBe(false)
+    expect(isSimplifyRequest('what is simple interest in bank')).toBe(false)
   })
 })
 

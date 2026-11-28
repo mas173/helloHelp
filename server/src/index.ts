@@ -17,6 +17,7 @@ import contactsRouter from './routes/contacts';
 import exotelRouter from './routes/exotelCallback';
 import exotelBotRouter from './routes/exotelBot';
 import { handleVoiceConnection } from './ws/voiceHandler';
+import { handleRtcSignalingConnection } from './ws/webrtcSignaling';
 import { startReminderScheduler } from './reminders/scheduler';
 import { startRetentionJob } from './observability/retention';
 
@@ -87,6 +88,10 @@ const wss = new WebSocketServer({ server });
 
 wss.on('connection', (ws: WebSocket, req: http.IncomingMessage) => {
   const pathname = new URL(req.url ?? '/', `http://${req.headers.host}`).pathname;
+  if (pathname === '/ws/rtc') {
+    handleRtcSignalingConnection(ws, req);
+    return;
+  }
   if (pathname !== '/ws/voice' && !pathname.startsWith('/ws/voice/')) {
     ws.close(1008, 'Unknown WebSocket path');
     return;

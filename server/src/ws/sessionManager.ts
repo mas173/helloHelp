@@ -9,12 +9,20 @@ export type SessionStatus = 'greeting' | 'listening' | 'thinking' | 'speaking' |
 /** Why human help was offered: 3 failed understandings, or an emergency. */
 export type EscalationReason = 'clarification' | 'emergency' | null;
 
+export interface ChatTurn {
+  role: 'user' | 'assistant';
+  text: string;
+  timestamp: string;
+}
+
 export interface SessionState {
   callId: string;
   phoneMasked: string;
   phoneRaw: string;
   state: SessionStatus;
   history: Turn[];
+  /** Complete conversation log persisted to calls.transcript_turns (7-day retention). */
+  chatLog: ChatTurn[];
   silenceTimer?: NodeJS.Timeout;
   retryCount: number;
   silencePromptCount: number;
@@ -47,16 +55,27 @@ export interface SessionState {
 
 // ─── SessionManager ───────────────────────────────────────────────────────────
 
+function formatCallerIdentifier(phoneRaw: string): string {
+  const trimmed = phoneRaw.trim();
+  if (!trimmed || trimmed === 'unknown') return 'Unknown';
+  const digits = trimmed.replace(/\D/g, '');
+  if (digits.length >= 6) {
+    return maskPhone(trimmed);
+  }
+  return trimmed;
+}
+
 class SessionManager {
   private sessions = new Map<string, SessionState>();
 
   createSession(callId: string, phoneRaw: string): SessionState {
     const session: SessionState = {
       callId,
-      phoneMasked: maskPhone(phoneRaw),
+      phoneMasked: formatCallerIdentifier(phoneRaw),
       phoneRaw,
       state: 'greeting',
       history: [],
+      chatLog: [],
       retryCount: 0,
       silencePromptCount: 0,
       language: 'hi',

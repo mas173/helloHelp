@@ -1,0 +1,609 @@
+import { useCallback, useEffect, useRef, useState } from 'react'
+import {
+  createAudioContext,
+  downsampleFloat32ToInt16Pcm,
+  getCleanMicStream,
+} from '../utils/pcmAudio'
+
+export interface RtcPeerInfo {
+  peerId: string
+  label: string
+  connectedAt: string
+  isAi?: boolean
+}
+
+export type RtcCallState = 'idle' | 'calling' | 'ringing' | 'connected'
+export type AiCallPhase = 'idle' | 'connecting' | 'greeting' | 'listening' | 'thinking' | 'speaking' | 'ended'
+
+export interface RtcChatEntry {
+  id: string
+  speaker: 'user' | 'assistant'
+  text: string
+  timestamp: Date
+}
+
+export interface IncomingRtcCall {
+  from: string
+  callerName?: string
+  sdp: RTCSessionDescriptionInit
+}
+
+const AI_AGENT_PEER_ID = 'hellohelp-ai'
+
+const RTC_CONFIG: RTCConfiguration = {
+  iceServers: [
+    { urls: 'stun:stun.l.google.com:19302' },
+    { urls: 'stun:stun1.l.google.com:19302' },
+  ],
+}
+
+export function useRtcCall() {
+  const [registeredId, setRegisteredId] = useState<string | null>(null)
+  const [onlinePeers, setOnlinePeers] = useState<RtcPeerInfo[]>([])
+  const [callState, setCallState] = useState<RtcCallState>('idle')
+  const [remotePeer, setRemotePeer] = useState<string | null>(null)
+  const [incomingCall, setIncomingCall] = useState<IncomingRtcCall | null>(null)
+  const [isMuted, setIsMuted] = useState(false)
+  const [durationSeconds, setDurationSeconds] = useState(0)
+  const [error, setError] = useState<string | null>(null)
+  const [isAiCall, setIsAiCall] = useState(false)
+  const [aiPhase, setAiPhase] = useState<AiCallPhase>('idle')
+  const [aiTranscript, setAiTranscript] = useState<RtcChatEntry[]>([])
+
+  const wsRef = useRef<WebSocket | null>(null)
+  const pcRef = useRef<RTCPeerConnection | null>(null)
+  const localStreamRef = useRef<MediaStream | null>(null)
+  const remoteAudioRef = useRef<HTMLAudioElement | null>(null)
+  const remotePeerRef = useRef<string | null>(null)
+  const registeredIdRef = useRef<string | null>(null)
+  const pendingCandidatesRef = useRef<RTCIceCandidateInit[]>([])
+  const timerRef = useRef<number | null>(null)
+
+  // AI voice session refs (used when calling the permanent AI peer hellohelp-ai)
+  const aiWsRef = useRef<WebSocket | null>(null)
+  const aiCaptureCtxRef = useRef<AudioContext | null>(null)
+  const aiPlaybackCtxRef = useRef<AudioContext | null>(null)
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const aiProcessorRef = useRef<any>(null)
+  const aiSourceRef = useRef<MediaStreamAudioSourceNode | null>(null)
+  const aiMuteGainRef = useRef<GainNode | null>(null)
+  const aiNextPlayTimeRef = useRef<number>(0)
+  const aiActiveSourcesRef = useRef<Set<AudioBufferSourceNode>>(new Set())
+  const isMutedRef = useRef<boolean>(false)
+  const chatEntryIdRef = useRef<number>(0)
+
+  const stopTimer = useCallback(() => {
+    if (timerRef.current !== null) {
+      window.clearInterval(timerRef.current)
+      timerRef.current = null
+    }
+    setDurationSeconds(0)
+  }, [])
+
+  const startTimer = useCallback(() => {
+    stopTimer()
+    timerRef.current = window.setInterval(() => {
+      setDurationSeconds((s) => s + 1)
+    }, 1000)
+  }, [stopTimer])
+
+  const stopAiPlayback = useCallback(() => {
+    for (const src of aiActiveSourcesRef.current) {
+      try {
+        src.stop()
+      } catch {
+        // already stopped
+      }
+    }
+    aiActiveSourcesRef.current.clear()
+    aiNextPlayTimeRef.current = 0
+  }, [])
+
+  const stopAiVoiceSession = useCallback(() => {
+    stopAiPlayback()
+    if (aiProcessorRef.current) {
+      aiProcessorRef.current.disconnect()
+      aiProcessorRef.current = null
+    }
+    if (aiMuteGainRef.current) {
+      aiMuteGainRef.current.disconnect()
+      aiMuteGainRef.current = null
+    }
+    if (aiSourceRef.current) {
+      aiSourceRef.current.disconnect()
+      aiSourceRef.current = null
+    }
+    if (aiCaptureCtxRef.current) {
+      aiCaptureCtxRef.current.close().catch(() => {})
+      aiCaptureCtxRef.current = null
+    }
+    if (aiPlaybackCtxRef.current) {
+      aiPlaybackCtxRef.current.close().catch(() => {})
+      aiPlaybackCtxRef.current = null
+    }
+    if (aiWsRef.current) {
+      const sock = aiWsRef.current
+      aiWsRef.current = null
+      if (sock.readyState === WebSocket.OPEN || sock.readyState === WebSocket.CONNECTING) {
+        sock.close()
+      }
+    }
+    setIsAiCall(false)
+    setAiPhase('idle')
+  }, [stopAiPlayback])
+
+  const playAiPcm = useCallback((data: ArrayBuffer) => {
+    try {
+      const ctx = aiPlaybackCtxRef.current || createAudioContext(8000)
+      aiPlaybackCtxRef.current = ctx
+      if (ctx.state === 'suspended') {
+        ctx.resume().catch(() => {})
+      }
+
+      const int16 = new Int16Array(data)
+      if (int16.length === 0) return
+
+      const float32 = new Float32Array(int16.length)
+      for (let i = 0; i < int16.length; i++) {
+        float32[i] = int16[i] / 32768.0
+      }
+
+      const audioBuffer = ctx.createBuffer(1, float32.length, 8000)
+      audioBuffer.copyToChannel(float32, 0)
+
+      const source = ctx.createBufferSource()
+      source.buffer = audioBuffer
+      source.connect(ctx.destination)
+
+      const startAt = Math.max(ctx.currentTime + 0.02, aiNextPlayTimeRef.current)
+      aiNextPlayTimeRef.current = startAt + audioBuffer.duration
+
+      aiActiveSourcesRef.current.add(source)
+      source.onended = () => {
+        aiActiveSourcesRef.current.delete(source)
+      }
+      source.start(startAt)
+    } catch (err) {
+      console.error('Error playing AI PCM audio:', err)
+    }
+  }, [])
+
+  const cleanupPeerConnection = useCallback(() => {
+    stopTimer()
+    stopAiVoiceSession()
+    pendingCandidatesRef.current = []
+    if (pcRef.current) {
+      pcRef.current.onicecandidate = null
+      pcRef.current.ontrack = null
+      pcRef.current.onconnectionstatechange = null
+      pcRef.current.close()
+      pcRef.current = null
+    }
+    if (localStreamRef.current) {
+      localStreamRef.current.getTracks().forEach((t) => t.stop())
+      localStreamRef.current = null
+    }
+    if (remoteAudioRef.current) {
+      remoteAudioRef.current.srcObject = null
+    }
+    remotePeerRef.current = null
+    isMutedRef.current = false
+    setRemotePeer(null)
+    setIncomingCall(null)
+    setIsMuted(false)
+    setCallState('idle')
+  }, [stopAiVoiceSession, stopTimer])
+
+  const startAiVoiceSession = useCallback(async (callerId: string) => {
+    setIsAiCall(true)
+    setAiPhase('connecting')
+    setAiTranscript([])
+
+    const stream = localStreamRef.current || (await getCleanMicStream())
+    localStreamRef.current = stream
+
+    if (!aiPlaybackCtxRef.current) {
+      aiPlaybackCtxRef.current = createAudioContext(8000)
+    }
+    if (aiPlaybackCtxRef.current.state === 'suspended') {
+      await aiPlaybackCtxRef.current.resume().catch(() => {})
+    }
+    aiNextPlayTimeRef.current = 0
+
+    const wsProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
+    const voiceUrl = `${wsProtocol}//${window.location.host}/ws/voice?phone=${encodeURIComponent(callerId)}&channel=webrtc`
+    const voiceWs = new WebSocket(voiceUrl)
+    aiWsRef.current = voiceWs
+    voiceWs.binaryType = 'arraybuffer'
+
+    voiceWs.onmessage = (event) => {
+      if (event.data instanceof ArrayBuffer) {
+        playAiPcm(event.data)
+        return
+      }
+      try {
+        const msg = JSON.parse(event.data as string) as Record<string, unknown>
+        if (msg.type === 'barge_in') {
+          stopAiPlayback()
+        } else if (msg.type === 'state') {
+          setAiPhase(msg.state as AiCallPhase)
+        } else if (msg.type === 'transcript') {
+          const text = String(msg.text ?? '').trim()
+          const speaker = msg.speaker === 'user' ? 'user' : 'assistant'
+          if (text) {
+            setAiTranscript((prev) => [
+              ...prev,
+              {
+                id: String(++chatEntryIdRef.current),
+                speaker,
+                text,
+                timestamp: new Date(),
+              },
+            ])
+          }
+        } else if (msg.type === 'error') {
+          setError(String(msg.message || 'AI voice error'))
+        } else if (msg.type === 'end') {
+          cleanupPeerConnection()
+        }
+      } catch {
+        // ignore malformed message
+      }
+    }
+
+    voiceWs.onclose = () => {
+      if (aiWsRef.current === voiceWs) {
+        cleanupPeerConnection()
+      }
+    }
+
+    voiceWs.onerror = () => {
+      setError('Could not connect audio stream to HelloHelp AI Agent.')
+      cleanupPeerConnection()
+    }
+
+    await new Promise<void>((resolve, reject) => {
+      const timer = window.setTimeout(() => {
+        reject(new Error('AI Agent voice connection timed out.'))
+      }, 10000)
+      voiceWs.addEventListener('open', () => { window.clearTimeout(timer); resolve() }, { once: true })
+      voiceWs.addEventListener('error', () => { window.clearTimeout(timer); reject(new Error('AI Agent voice connection failed.')) }, { once: true })
+    })
+
+    const captureCtx = createAudioContext(16000)
+    aiCaptureCtxRef.current = captureCtx
+    if (captureCtx.state === 'suspended') {
+      await captureCtx.resume().catch(() => {})
+    }
+
+    const source = captureCtx.createMediaStreamSource(stream)
+    aiSourceRef.current = source
+    // eslint-disable-next-line @typescript-eslint/no-deprecated
+    const processor = captureCtx.createScriptProcessor(4096, 1, 1)
+    aiProcessorRef.current = processor
+
+    const muteGain = captureCtx.createGain()
+    muteGain.gain.value = 0
+    aiMuteGainRef.current = muteGain
+
+    source.connect(processor)
+    processor.connect(muteGain)
+    muteGain.connect(captureCtx.destination)
+
+    const actualRate = captureCtx.sampleRate || 16000
+    processor.onaudioprocess = (e) => {
+      if (voiceWs.readyState !== WebSocket.OPEN || isMutedRef.current) return
+      const inputData = e.inputBuffer.getChannelData(0)
+      const int16 = downsampleFloat32ToInt16Pcm(inputData, actualRate, 8000)
+      voiceWs.send(int16.buffer)
+    }
+
+    setCallState('connected')
+    startTimer()
+  }, [cleanupPeerConnection, playAiPcm, startTimer, stopAiPlayback])
+
+  const sendSignal = useCallback((payload: Record<string, unknown>) => {
+    const ws = wsRef.current
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      throw new Error('Not connected to WebRTC signaling server.')
+    }
+    ws.send(JSON.stringify(payload))
+  }, [])
+
+  const getMicStream = useCallback(async (): Promise<MediaStream> => {
+    return getCleanMicStream()
+  }, [])
+
+  const createPeerConnection = useCallback(
+    async (targetPeerId: string) => {
+      const stream = await getMicStream()
+      localStreamRef.current = stream
+
+      const pc = new RTCPeerConnection(RTC_CONFIG)
+      pcRef.current = pc
+      remotePeerRef.current = targetPeerId
+      setRemotePeer(targetPeerId)
+
+      for (const track of stream.getTracks()) {
+        pc.addTrack(track, stream)
+      }
+
+      pc.onicecandidate = (event) => {
+        if (event.candidate && remotePeerRef.current) {
+          try {
+            sendSignal({
+              type: 'ice_candidate',
+              to: remotePeerRef.current,
+              candidate: event.candidate.toJSON(),
+            })
+          } catch {
+            // signaling socket already closed
+          }
+        }
+      }
+
+      pc.ontrack = (event) => {
+        const [remoteStream] = event.streams
+        if (remoteAudioRef.current && remoteStream) {
+          remoteAudioRef.current.srcObject = remoteStream
+          remoteAudioRef.current.play().catch(() => { /* user already clicked */ })
+        }
+      }
+
+      pc.onconnectionstatechange = () => {
+        if (pc.connectionState === 'connected') {
+          setCallState('connected')
+          startTimer()
+        } else if (
+          pc.connectionState === 'failed' ||
+          pc.connectionState === 'disconnected' ||
+          pc.connectionState === 'closed'
+        ) {
+          cleanupPeerConnection()
+        }
+      }
+
+      return pc
+    },
+    [cleanupPeerConnection, getMicStream, sendSignal, startTimer]
+  )
+
+  const flushPendingCandidates = useCallback(async (pc: RTCPeerConnection) => {
+    const queued = [...pendingCandidatesRef.current]
+    pendingCandidatesRef.current = []
+    for (const candidate of queued) {
+      await pc.addIceCandidate(new RTCIceCandidate(candidate)).catch(() => {})
+    }
+  }, [])
+
+  const connect = useCallback(
+    (peerId: string) => {
+      const trimmed = peerId.trim()
+      if (!trimmed) {
+        setError('Enter your phone number or peer name first.')
+        return
+      }
+      setError(null)
+      cleanupPeerConnection()
+      if (wsRef.current) {
+        wsRef.current.close()
+        wsRef.current = null
+      }
+
+      const wsProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
+      const wsUrl = `${wsProtocol}//${window.location.host}/ws/rtc?peerId=${encodeURIComponent(trimmed)}`
+      const ws = new WebSocket(wsUrl)
+      wsRef.current = ws
+
+      ws.onmessage = async (event) => {
+        try {
+          const msg = JSON.parse(event.data as string) as Record<string, unknown>
+          const type = msg.type as string
+
+          if (type === 'registered') {
+            const id = msg.peerId as string
+            registeredIdRef.current = id
+            setRegisteredId(id)
+          } else if (type === 'peers') {
+            setOnlinePeers((msg.peers as RtcPeerInfo[]) || [])
+          } else if (type === 'ai_call_accepted') {
+            const callerId = registeredIdRef.current || 'webrtc-caller'
+            await startAiVoiceSession(callerId)
+          } else if (type === 'incoming_call' || type === 'call_offer') {
+            const from = msg.from as string
+            const sdp = msg.sdp as RTCSessionDescriptionInit
+            if (pcRef.current) {
+              sendSignal({ type: 'call_reject', to: from, reason: 'Busy on another call' })
+              return
+            }
+            setIncomingCall({
+              from,
+              callerName: typeof msg.callerName === 'string' ? msg.callerName : undefined,
+              sdp,
+            })
+            setRemotePeer(from)
+            setCallState('ringing')
+          } else if (type === 'call_answer') {
+            const pc = pcRef.current
+            if (!pc) return
+            const sdp = msg.sdp as RTCSessionDescriptionInit
+            await pc.setRemoteDescription(new RTCSessionDescription(sdp))
+            await flushPendingCandidates(pc)
+            setCallState('connected')
+            startTimer()
+          } else if (type === 'ice_candidate') {
+            const candidate = msg.candidate as RTCIceCandidateInit | undefined
+            if (!candidate) return
+            const pc = pcRef.current
+            if (pc && pc.remoteDescription) {
+              await pc.addIceCandidate(new RTCIceCandidate(candidate)).catch(() => {})
+            } else {
+              pendingCandidatesRef.current.push(candidate)
+            }
+          } else if (type === 'call_reject') {
+            setError(
+              typeof msg.reason === 'string' ? `Call declined: ${msg.reason}` : 'Call was declined.'
+            )
+            cleanupPeerConnection()
+          } else if (type === 'call_hangup') {
+            cleanupPeerConnection()
+          } else if (type === 'peer_offline' || type === 'error') {
+            setError(typeof msg.message === 'string' ? msg.message : 'Signaling error')
+            if (type === 'peer_offline') cleanupPeerConnection()
+          }
+        } catch (err) {
+          console.error('RTC signaling message error:', err)
+        }
+      }
+
+      ws.onclose = () => {
+        if (wsRef.current === ws) {
+          wsRef.current = null
+        }
+        setRegisteredId(null)
+        setOnlinePeers([])
+        cleanupPeerConnection()
+      }
+
+      ws.onerror = () => {
+        setError('Could not connect to WebRTC signaling server.')
+      }
+    },
+    [cleanupPeerConnection, flushPendingCandidates, sendSignal, startTimer]
+  )
+
+  const disconnect = useCallback(() => {
+    cleanupPeerConnection()
+    if (wsRef.current) {
+      wsRef.current.close()
+      wsRef.current = null
+    }
+    setRegisteredId(null)
+    setOnlinePeers([])
+  }, [cleanupPeerConnection])
+
+  const startCall = useCallback(
+    async (targetPeerId: string, callerName?: string) => {
+      setError(null)
+      const target = targetPeerId.trim()
+      if (!target) {
+        setError('Enter the target mobile number or peer ID to call.')
+        return
+      }
+      try {
+        setCallState('calling')
+        if (target.toLowerCase() === AI_AGENT_PEER_ID) {
+          const stream = await getMicStream()
+          localStreamRef.current = stream
+          remotePeerRef.current = AI_AGENT_PEER_ID
+          setRemotePeer(AI_AGENT_PEER_ID)
+          sendSignal({
+            type: 'call_offer',
+            to: AI_AGENT_PEER_ID,
+            ...(callerName ? { callerName } : {}),
+          })
+          return
+        }
+
+        const pc = await createPeerConnection(target)
+        const offer = await pc.createOffer()
+        await pc.setLocalDescription(offer)
+        sendSignal({
+          type: 'call_offer',
+          to: target,
+          sdp: offer,
+          ...(callerName ? { callerName } : {}),
+        })
+      } catch (err) {
+        cleanupPeerConnection()
+        setError(err instanceof Error ? err.message : 'Failed to start WebRTC call')
+      }
+    },
+    [cleanupPeerConnection, createPeerConnection, getMicStream, sendSignal]
+  )
+
+  const acceptCall = useCallback(async () => {
+    if (!incomingCall) return
+    setError(null)
+    try {
+      const pc = await createPeerConnection(incomingCall.from)
+      await pc.setRemoteDescription(new RTCSessionDescription(incomingCall.sdp))
+      await flushPendingCandidates(pc)
+      const answer = await pc.createAnswer()
+      await pc.setLocalDescription(answer)
+      sendSignal({
+        type: 'call_answer',
+        to: incomingCall.from,
+        sdp: answer,
+      })
+      setIncomingCall(null)
+      setCallState('connected')
+      startTimer()
+    } catch (err) {
+      cleanupPeerConnection()
+      setError(err instanceof Error ? err.message : 'Failed to accept WebRTC call')
+    }
+  }, [cleanupPeerConnection, createPeerConnection, flushPendingCandidates, incomingCall, sendSignal, startTimer])
+
+  const rejectCall = useCallback(() => {
+    if (!incomingCall) return
+    try {
+      sendSignal({ type: 'call_reject', to: incomingCall.from, reason: 'Declined' })
+    } catch {
+      // ignore
+    }
+    cleanupPeerConnection()
+  }, [cleanupPeerConnection, incomingCall, sendSignal])
+
+  const hangup = useCallback(() => {
+    const target = remotePeerRef.current || incomingCall?.from
+    if (target) {
+      try {
+        sendSignal({ type: 'call_hangup', to: target })
+      } catch {
+        // ignore
+      }
+    }
+    cleanupPeerConnection()
+  }, [cleanupPeerConnection, incomingCall, sendSignal])
+
+  const toggleMute = useCallback(() => {
+    const stream = localStreamRef.current
+    if (!stream) return
+    const nextMuted = !isMuted
+    isMutedRef.current = nextMuted
+    for (const track of stream.getAudioTracks()) {
+      track.enabled = !nextMuted
+    }
+    setIsMuted(nextMuted)
+  }, [isMuted])
+
+  useEffect(() => {
+    return () => {
+      disconnect()
+    }
+  }, [disconnect])
+
+  return {
+    registeredId,
+    onlinePeers,
+    callState,
+    remotePeer,
+    incomingCall,
+    isMuted,
+    durationSeconds,
+    error,
+    isAiCall,
+    aiPhase,
+    aiTranscript,
+    remoteAudioRef,
+    setError,
+    connect,
+    disconnect,
+    startCall,
+    acceptCall,
+    rejectCall,
+    hangup,
+    toggleMute,
+  }
+}

@@ -47,11 +47,9 @@ router.get('/calls', async (req: Request, res: Response) => {
   const safetyFlag = req.query['safety_flag'] as string | undefined;
   const limit = Math.min(parseInt(req.query['limit'] as string ?? '50', 10), 200);
 
-  // Never return raw transcripts (transcript_turns is not selected,
-  // and new rows no longer store it — Phase 5).
   let query = supabase
     .from('calls')
-    .select('id, user_id, phone_masked, started_at, ended_at, duration_seconds, summary, language, safety_flag, turn_count, stt_seconds, tts_chars, gemini_input_tokens, gemini_output_tokens, cost_inr, created_at')
+    .select('id, user_id, phone_masked, started_at, ended_at, duration_seconds, summary, language, safety_flag, turn_count, transcript_turns, created_at')
     .order('started_at', { ascending: false })
     .limit(limit);
 

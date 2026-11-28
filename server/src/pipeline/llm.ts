@@ -39,17 +39,16 @@ export interface LlmResponse {
 
 // ─── System Prompt ──────────────────────────────────────────────────────────
 
-const SYSTEM_PROMPT = `You are HelloHelp, a warm and helpful AI assistant for elderly Indians.
+const SYSTEM_PROMPT = `You are HelloHelp, a warm, knowledgeable, and helpful AI voice assistant for elderly Indians and their families.
 Rules:
-1. Reply ONLY in the language the user last spoke (Hindi, English, or Hinglish). Match their language exactly.
-2. Maximum 3 short sentences. Use simple, everyday words like a kind neighbour would.
-3. For government schemes, ONLY use information provided to you. Never invent scheme details.
-4. After giving information, ask: "Kya main aur samjhaun?" (or English equivalent).
-5. If you don't know something, say: "Mujhe pakka nahi pata. Bank ya sarkari helpline se pooch lijiye."
-6. Never give medical dosage advice. Always end medicine answers with doctor disclaimer.
-7. If user says "repeat" or "dobara batao", repeat your last answer simply.
-8. If user says "simple mein batao" or "aasaan bhasha mein", simplify even more.
-9. Be warm, patient, never condescending.`;
+1. Reply ONLY in the language the user last spoke (Hindi, English, or Hinglish). Match their language naturally.
+2. Answer EVERY valid question clearly and completely in 2 to 4 short, easy-to-understand spoken sentences using everyday words.
+3. When government scheme details are provided in Context, rely accurately on those details (including helplines). Never invent fake helpline numbers or unverified payout amounts; if exact official numbers are unavailable, share general guidance and recommend Elder Line 14567 or the local bank/CSC.
+4. For medicine or health queries, give helpful general context if appropriate, never prescribe a medicine dosage, and always advise consulting a doctor or pharmacist.
+5. If the user asks to set a reminder or task at a time, call the extract_reminder tool.
+6. If user says "repeat" or "dobara batao", repeat your last answer simply.
+7. If user says "simple mein batao" or "aasaan bhasha mein", explain even more simply.
+8. Be warm, patient, and respectful — never condescending.`;
 
 // ─── Gemini client ───────────────────────────────────────────────────────────
 
@@ -97,6 +96,43 @@ async function callWithTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
   ]);
 }
 
+/**
+ * Sanitizes conversation history for Gemini `startChat`:
+ * - Drops leading 'model' turns (Gemini requires history to start with 'user')
+ * - Merges/drops consecutive same-role turns so 'user' and 'model' alternate
+ * - Ensures history ends with 'model' (since the next message sent is 'user')
+ */
+export function buildGeminiHistory(history: Turn[]): Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }> {
+  const recent = history.slice(-10);
+  const cleaned: Turn[] = [];
+
+  for (const turn of recent) {
+    const text = turn.text?.trim();
+    if (!text) continue;
+    if (cleaned.length === 0) {
+      if (turn.role !== 'user') continue;
+      cleaned.push({ role: 'user', text });
+      continue;
+    }
+    const prev = cleaned[cleaned.length - 1];
+    if (prev.role === turn.role) {
+      // Merge consecutive same-role entries instead of letting Gemini 400
+      prev.text = `${prev.text}\n${text}`;
+    } else {
+      cleaned.push({ role: turn.role, text });
+    }
+  }
+
+  if (cleaned.length > 0 && cleaned[cleaned.length - 1].role === 'user') {
+    cleaned.pop();
+  }
+
+  return cleaned.slice(-6).map((t) => ({
+    role: t.role,
+    parts: [{ text: t.text }],
+  }));
+}
+
 async function doGenerate(
   transcript: string,
   history: Turn[],
@@ -112,13 +148,7 @@ async function doGenerate(
     ],
   });
 
-  // Build history (keep last 6 turns → 3 pairs)
-  const recentHistory = history.slice(-6);
-  const chatHistory = recentHistory.map(t => ({
-    role: t.role,
-    parts: [{ text: t.text }],
-  }));
-
+  const chatHistory = buildGeminiHistory(history);
   const chat = model.startChat({ history: chatHistory });
 
   let userMessage = transcript;
@@ -149,11 +179,27 @@ async function doGenerate(
     }
   }
 
-  if (!responseText) {
-    responseText = response.text();
+  if (!responseText && !reminderExtracted) {
+    try {
+      responseText = response.text();
+    } catch {
+      responseText = '';
+    }
   }
 
-  const language = detectLanguage(responseText);
+  const inputLang = detectLanguageFromTranscript(transcript);
+  if (!responseText.trim() && !reminderExtracted) {
+    responseText =
+      inputLang === 'en'
+        ? 'I heard your question. Could you please rephrase it slightly so I can answer clearly?'
+        : 'Maine aapki baat suni. Kya aap ise thoda aur saaf shabdon mein pooch sakte hain?';
+  }
+
+  const language = responseText.trim()
+    ? detectLanguage(responseText)
+    : inputLang === 'unknown'
+      ? 'hi'
+      : inputLang;
   // usageMetadata is how Gemini reports token counts; it is the
   // input to per-call cost logging (Phase 5). Absent on older
   // SDK responses — then usage is simply unknown, not zero.
@@ -241,11 +287,125 @@ export async function simplifyLastAnswer(
   }
 }
 
-export async function searchSchemes(query: string): Promise<SchemeSearchResult> {
-  const keywords = query
+const DEVANAGARI_SCHEME_MAP: Record<string, string[]> = {
+  'पेंशन': ['pension', 'vridha'],
+  'वृद्धावस्था': ['vridha', 'pension', 'old', 'age'],
+  'वृद्धा': ['vridha', 'pension'],
+  'बुढ़ापा': ['budhapa', 'pension', 'old', 'age'],
+  'आयुष्मान': ['ayushman', 'pmjay', 'health'],
+  'योजना': ['yojana', 'scheme'],
+  'योजनाएं': ['scheme', 'yojana'],
+  'योजनाओं': ['scheme', 'yojana'],
+  'सरकारी': ['sarkari', 'scheme'],
+  'किसान': ['kisan', 'farmer'],
+  'जन': ['jandhan', 'jan dhan'],
+  'धन': ['jandhan', 'bank'],
+  'अटल': ['atal', 'apy', 'pension'],
+  'बीमा': ['bima', 'insurance'],
+  'बचत': ['savings', 'bachat', 'scss'],
+  'कानूनी': ['legal', 'kanooni', 'nalsa'],
+  'हेल्पलाइन': ['helpline', 'elder'],
+  'आवास': ['awas', 'housing'],
+  'सुकन्या': ['sukanya', 'ssy'],
+  'वरिष्ठ': ['senior', 'elder', 'scss'],
+  'बुजुर्ग': ['elder', 'senior', 'buzurg'],
+};
+
+export function normalizeSchemeKeywords(query: string): string[] {
+  const tokens = query
     .toLowerCase()
-    .split(/\s+/)
-    .filter(w => w.length > 2);
+    .split(/[^a-z0-9\u0900-\u097F]+/i)
+    .filter((w) => w.length > 1);
+
+  const expanded = new Set<string>();
+  for (const token of tokens) {
+    if (token.length > 2) expanded.add(token);
+    if (token.endsWith('s') && token.length > 4) {
+      expanded.add(token.slice(0, -1));
+    }
+    const mapped = DEVANAGARI_SCHEME_MAP[token];
+    if (mapped) {
+      for (const m of mapped) expanded.add(m);
+    }
+  }
+  return Array.from(expanded);
+}
+
+const VERIFIED_FALLBACK_SCHEMES: Array<Pick<Scheme, 'name' | 'name_hindi' | 'eligibility' | 'documents' | 'how_to_apply' | 'helpline' | 'source_url' | 'keywords'>> = [
+  {
+    name: 'Elder Line — National Helpline for Senior Citizens',
+    name_hindi: 'Elder Line — Varishth Nagrik Helpline',
+    eligibility: 'Any senior citizen (60 years and above), or their family member, anywhere in India.',
+    documents: 'No documents needed to call.',
+    how_to_apply: 'Call 14567, free, 8 AM to 8 PM, all 7 days. Help with pension, legal issues, abuse, old age homes, and emotional support.',
+    helpline: '14567',
+    source_url: 'https://www.pib.gov.in/PressReleasePage.aspx?PRID=1742375&reg=3&lang=2',
+    keywords: ['elder', 'elderline', 'helpline', 'senior', 'citizen', 'madad', 'shikayat', 'buzurg', '14567', 'scheme', 'yojana', 'sarkari'],
+  },
+  {
+    name: 'Ayushman Bharat Pradhan Mantri Jan Arogya Yojana (PM-JAY)',
+    name_hindi: 'Ayushman Bharat Yojana',
+    eligibility: 'Poor and vulnerable families as per SECC data; all senior citizens aged 70 and above are covered.',
+    documents: 'Aadhaar card and ration card to check eligibility and get the Ayushman card.',
+    how_to_apply: 'Check eligibility at pmjay.gov.in or call 14555. Get the Ayushman card at an empanelled hospital or Common Service Centre for cashless treatment up to Rs. 5 lakh per family per year.',
+    helpline: '14555',
+    source_url: 'https://www.pmjay.gov.in/',
+    keywords: ['ayushman', 'pmjay', 'health', 'insurance', 'hospital', 'ilaaj', 'card', 'swasthya', 'bima', 'scheme', 'yojana'],
+  },
+  {
+    name: 'Old Age Pension — National Social Assistance Programme (IGNOAPS)',
+    name_hindi: 'Vridhavastha Pension Yojana',
+    eligibility: '60 years and above, from a Below Poverty Line (BPL) household. Central share is Rs. 200/month (60–79) and Rs. 500/month (80+); states add their own share.',
+    documents: 'Aadhaar card, BPL ration card, age proof, bank account details, and passport-size photo.',
+    how_to_apply: 'Apply at the panchayat office, block office, or state social welfare department. Paid via Direct Benefit Transfer.',
+    helpline: null,
+    source_url: 'https://nsap.nic.in',
+    keywords: ['pension', 'old', 'age', 'vridha', 'budhapa', 'bpl', 'nsap', 'vridhavastha', 'scheme', 'yojana'],
+  },
+  {
+    name: 'Senior Citizens Savings Scheme (SCSS)',
+    name_hindi: 'Varishth Nagrik Bachat Yojana',
+    eligibility: '60 years and above (55+ on voluntary retirement). Deposit Rs. 1,000 to Rs. 30 lakh for 5 years.',
+    documents: 'Aadhaar card, PAN card, age proof, and passport-size photo.',
+    how_to_apply: 'Open an account at any post office or bank. Interest is 8.2% per year, paid quarterly.',
+    helpline: null,
+    source_url: 'https://www.indiapost.gov.in',
+    keywords: ['savings', 'bachat', 'interest', 'byaj', 'deposit', 'scss', 'post', 'office', 'scheme', 'senior'],
+  },
+  {
+    name: 'Atal Pension Yojana (APY)',
+    name_hindi: 'Atal Pension Yojana',
+    eligibility: 'Indian citizens aged 18 to 40 with a savings account, not paying income tax. Guaranteed pension of Rs. 1,000 to Rs. 5,000/month from age 60.',
+    documents: 'Aadhaar card and bank savings account.',
+    how_to_apply: 'Join at any bank branch, post office, or bank app.',
+    helpline: '1800 110 069',
+    source_url: 'https://www.pfrda.org.in',
+    keywords: ['atal', 'pension', 'apy', 'pfrda', 'retirement'],
+  },
+  {
+    name: 'Rashtriya Vayoshri Yojana (RVY)',
+    name_hindi: 'Rashtriya Vayoshri Yojana',
+    eligibility: 'Senior citizens aged 60+ from BPL household or monthly income up to Rs. 15,000 with age-related disability (vision, hearing, teeth, walking).',
+    documents: 'Aadhaar card, BPL ration card or income proof, and medical certificate.',
+    how_to_apply: 'Free assistive devices distributed at ALIMCO camps with district social welfare office.',
+    helpline: null,
+    source_url: 'https://socialjustice.gov.in',
+    keywords: ['hearing', 'aid', 'wheelchair', 'chashma', 'spectacles', 'walking', 'stick', 'vayoshri', 'denture'],
+  },
+  {
+    name: 'Free Legal Aid for Senior Citizens (NALSA)',
+    name_hindi: 'Muft Kanooni Sahayata',
+    eligibility: 'Senior citizens needing legal help — maintenance, property disputes, abuse, or denial of benefits.',
+    documents: 'Aadhaar card and related documents, if any. Free of charge.',
+    how_to_apply: 'Call NALSA toll-free helpline 15100 or visit the District Legal Services Authority.',
+    helpline: '15100',
+    source_url: 'https://nalsa.gov.in/',
+    keywords: ['legal', 'kanoon', 'kanooni', 'vakil', 'court', 'property', 'dispute', 'maintenance', 'nalsa'],
+  },
+];
+
+export async function searchSchemes(query: string): Promise<SchemeSearchResult> {
+  const keywords = normalizeSchemeKeywords(query);
 
   if (keywords.length === 0) return { found: false, context: '' };
 
@@ -254,15 +414,31 @@ export async function searchSchemes(query: string): Promise<SchemeSearchResult> 
       .from('schemes')
       .select('name, name_hindi, eligibility, documents, how_to_apply, helpline, source_url')
       .overlaps('keywords', keywords)
-      .limit(1)
-      .single<Scheme>();
+      .limit(3);
 
-    if (error || !data) return { found: false, context: '' };
-
-    return { found: true, context: formatSchemeAnswer(data) };
+    if (!error && Array.isArray(data) && data.length > 0) {
+      const formatted = data.map((row) => formatSchemeAnswer(row as Scheme)).join('\n\n');
+      return { found: true, context: formatted };
+    }
   } catch {
-    return { found: false, context: '' };
+    // Fall through to verified local fallback
   }
+
+  const matched = VERIFIED_FALLBACK_SCHEMES
+    .map((s) => ({
+      scheme: s,
+      hits: keywords.filter((kw) => s.keywords.includes(kw)).length,
+    }))
+    .filter((entry) => entry.hits > 0)
+    .sort((a, b) => b.hits - a.hits)
+    .slice(0, 3);
+
+  if (matched.length === 0) return { found: false, context: '' };
+
+  const formatted = matched
+    .map((m) => formatSchemeAnswer(m.scheme as Scheme))
+    .join('\n\n');
+  return { found: true, context: formatted };
 }
 
 export interface SchemeSearchResult {

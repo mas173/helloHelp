@@ -1,12 +1,11 @@
 import WebSocket from 'ws';
 import { IncomingMessage } from 'http';
-import { sessionManager, type SessionState, type SessionStatus } from './sessionManager';
+import { sessionManager, type ChatTurn, type SessionState, type SessionStatus } from './sessionManager';
 import { transcribeAudio } from '../pipeline/stt';
-import { synthesize, synthesizeStream } from '../pipeline/tts';
+import { synthesizeStream } from '../pipeline/tts';
 import {
   detectLanguageFromTranscript,
   interpretLanguageAnswer,
-  isLanguageUncertain,
   resolveCallLanguage,
   resolveTtsLanguageCode,
   type DetectedLanguage,
@@ -39,7 +38,7 @@ import {
   listPendingReminders,
   matchRemindersForCancel,
 } from '../reminders/manage';
-import { generateResponse, searchSchemes, simplifyLastAnswer, dontKnowMessage, isSchemeQuestion, type ReminderExtraction, type TokenUsage } from '../pipeline/llm';
+import { generateResponse, searchSchemes, simplifyLastAnswer, type ReminderExtraction, type TokenUsage } from '../pipeline/llm';
 import { answerInLanguage, findEverydayAnswer } from '../pipeline/everydayInfo';
 import {
   getLastModelAnswer,
@@ -72,8 +71,10 @@ import {
 // ─── Constants ────────────────────────────────────────────────────────────────
 
 const SILENCE_THRESHOLD = 300;
+const BARGE_IN_THRESHOLD = 600;
+const PRE_ROLL_MAX_BYTES = 8000; // 0.5s at 8kHz 16-bit mono
 const END_OF_SPEECH_MS = 1500;
-const ABSOLUTE_SILENCE_MS = 8000;
+const ABSOLUTE_SILENCE_MS = 12000;
 
 const GREETING = 'Namaste! Main HelloHelp hoon, ek AI sahayak. Aap kya poochna chahte hain?';
 const SILENCE_PROMPT = 'Kya aap wahan hain? Aap boliye.';
@@ -115,6 +116,28 @@ function getIstTimeString(): string {
 
 function splitIntoSentences(text: string): string[] {
   return text.split(/(?<=[।.!?])\s+/).filter(s => s.trim().length > 0);
+}
+
+/**
+ * Builds a concise caregiver summary from the full conversation log.
+ */
+export function buildCallSummary(chatLog: ChatTurn[]): string {
+  const userTurns = chatLog.filter((t) => t.role === 'user').map((t) => t.text.trim()).filter(Boolean);
+  const assistantTurns = chatLog.filter((t) => t.role === 'assistant').map((t) => t.text.trim()).filter(Boolean);
+
+  if (userTurns.length === 0) {
+    return (assistantTurns[assistantTurns.length - 1] ?? '').substring(0, 200);
+  }
+
+  const firstQuery = userTurns[0];
+  const lastQuery = userTurns[userTurns.length - 1];
+  const topicText =
+    userTurns.length === 1
+      ? firstQuery
+      : `${firstQuery} ... ${lastQuery} (${userTurns.length} queries)`;
+  const lastReply = assistantTurns[assistantTurns.length - 1] ?? '';
+  const combined = lastReply ? `Asked: ${topicText} | Reply: ${lastReply}` : `Asked: ${topicText}`;
+  return combined.length > 280 ? `${combined.slice(0, 277)}...` : combined;
 }
 
 // ─── Main handler ─────────────────────────────────────────────────────────────
@@ -187,8 +210,21 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
   let absoluteSilenceTimer: NodeJS.Timeout | null = null;
   let bargeIn = false;
   let processingUtterance = false;
+  let callSaved = false;
 
   // ── Helpers ──
+
+  function recordChatTurn(role: 'user' | 'assistant', text: string): void {
+    const trimmed = text.trim();
+    if (!trimmed) return;
+    const s = sessionManager.getSession(callId);
+    if (!s) return;
+    s.chatLog.push({
+      role,
+      text: trimmed,
+      timestamp: new Date().toISOString(),
+    });
+  }
 
   function sendDemoEvent(payload: Record<string, unknown>): void {
     if (exotelMode || ws.readyState !== WebSocket.OPEN) return;
@@ -338,6 +374,7 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
 
     setSessionState('speaking', { isSpeaking: true });
     bargeIn = false;
+    recordChatTurn('assistant', text);
     sendDemoEvent({ type: 'transcript', speaker: 'assistant', text, isFinal: true });
 
     const sentences = splitIntoSentences(text);
@@ -430,11 +467,12 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
   }
 
   async function saveCallToDb(): Promise<void> {
+    if (callSaved) return;
     const s = sessionManager.getSession(callId);
     if (!s) return;
+    callSaved = true;
 
-    const lastModelTurn = [...s.history].reverse().find(t => t.role === 'model');
-    const summary = lastModelTurn?.text?.substring(0, 200) ?? '';
+    const summary = buildCallSummary(s.chatLog);
     const durationSeconds = Math.round((Date.now() - s.startedAt.getTime()) / 1000);
     const cost = estimateCost(callUsage);
 
@@ -446,13 +484,8 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
         summary,
         language: s.language,
         safety_flag: s.safetyFlag ?? null,
-        turn_count: s.history.filter(t => t.role === 'user').length,
-        // Phase 5 privacy: full transcript_turns are no longer
-        // stored — the dashboard only ever shows the summary, and
-        // a transcript is sensitive data kept unnecessarily. Old
-        // rows keep their transcripts until the retention job
-        // clears them (see observability/retention.ts).
-        transcript_turns: [],
+        turn_count: s.chatLog.filter(t => t.role === 'user').length,
+        transcript_turns: s.chatLog,
         phone_masked: s.phoneMasked,
         stt_seconds: Math.round(callUsage.sttSeconds * 100) / 100,
         tts_chars: callUsage.ttsChars,
@@ -463,7 +496,7 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
       if (error) {
         log.error({ msg: 'Failed to save call to DB', err: error });
       } else {
-        log.info({ msg: 'Call saved to DB', durationSeconds, costInr: cost.totalInr });
+        log.info({ msg: 'Call saved to DB', durationSeconds, turns: s.chatLog.length });
       }
     } catch (err) {
       log.error({ msg: 'Failed to save call to DB', err });
@@ -534,14 +567,14 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
         return;
       }
 
-      // 2. Transcribe — pass the caller's known language as a hint so
-      // STT does not have to re-detect it every turn.
+      // 2. Transcribe — only pass language hint once confirmed so Turn 1
+      // does not force an English caller into Hindi STT.
       let sttResult;
       try {
         sttResult = await transcribeAudio(
           utterancePcm,
           callId,
-          s.language as SessionLanguage
+          s.languageConfirmed ? (s.language as SessionLanguage) : undefined
         );
         // Only successful transcriptions count towards STT cost.
         callUsage.sttSeconds += pcmBytesToSeconds(utterancePcm.length);
@@ -558,6 +591,7 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
 
       const transcript = sttResult.transcript.trim();
       if (transcript) {
+        recordChatTurn('user', transcript);
         sendDemoEvent({ type: 'transcript', speaker: 'user', text: transcript, isFinal: true });
       }
 
@@ -646,12 +680,12 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
         });
         log.info({ msg: 'Language answer unclear, keeping best guess', language: bestGuess.language });
       } else if (
-        isLanguageUncertain(sttResult.confidence, sttLanguage, transcriptLanguage) &&
+        transcriptLanguage === 'unknown' &&
+        sttResult.confidence < 0.75 &&
         !langSession.languageAsked &&
         !langSession.languageConfirmed
       ) {
-        // Uncertain language — ask once, politely, and remember the
-        // answer next turn. This turn's content is set aside.
+        // Only ask once when the transcript has no detectable language signal.
         sessionManager.updateSession(callId, { languageAsked: true });
         log.info({ msg: 'Language uncertain, asking caller once', sttLanguage, transcriptLanguage });
         await speak(LANGUAGE_ASK_PROMPT);
@@ -659,9 +693,15 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
         processingUtterance = false;
         return;
       } else {
+        // When transcript clearly indicates English while STT defaulted to hi-IN,
+        // trust transcriptLanguage so English queries are answered in English.
+        const effectiveSttLang: DetectedLanguage =
+          !langSession.languageConfirmed && transcriptLanguage === 'en' && sttLanguage === 'hi'
+            ? 'en'
+            : sttLanguage;
         const resolved = resolveCallLanguage(
           langSession.language as SessionLanguage,
-          sttLanguage,
+          effectiveSttLang,
           sttResult.confidence,
           transcriptLanguage
         );
@@ -937,14 +977,10 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
       const history = [...updatedSession.history, { role: 'user' as const, text: transcript }];
       sessionManager.updateSession(callId, { history: history.slice(-6) });
 
-      // 9. Search schemes. Scheme answers come ONLY from the
-      // schemes table, never from model memory. When no scheme
-      // matches, try the curated everyday answers next (UPI,
-      // pension status, helplines, ...); only when neither has an
-      // answer does a scheme question take the don't-know path:
-      // say so plainly, offer human help, and let the caller's
-      // yes/no on the next turn drive the Phase 3 escalation
-      // (step 6b).
+      // 9. Search verified government schemes & everyday curated info.
+      // When a verified scheme matches, inject it as context for Gemini.
+      // When no curated topic matches, let Gemini answer the caller's
+      // query directly instead of refusing with a blanket don't-know.
       const schemeResult = await searchSchemes(transcript);
       let schemeContext = schemeResult.context;
       if (!schemeResult.found) {
@@ -954,21 +990,11 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
           const message = answerInLanguage(everyday, everydaySession.language);
           log.info({ msg: 'Everyday answer from curated source', topic: everyday.id });
           sessionManager.updateSession(callId, {
-            history: [...everydaySession.history, { role: 'model' as const, text: message }].slice(-6),
-          });
-          await speak(message);
-          setSessionState('listening');
-          processingUtterance = false;
-          return;
-        }
-        if (isSchemeQuestion(transcript)) {
-          const dontKnowSession = sessionManager.getSession(callId)!;
-          const message = dontKnowMessage(dontKnowSession.language);
-          log.info({ msg: 'Scheme question with no match, taking don\'t-know path', transcript });
-          sessionManager.updateSession(callId, {
-            escalationOffered: true,
-            escalationReason: 'clarification',
-            history: [...dontKnowSession.history, { role: 'model' as const, text: message }].slice(-6),
+            history: [
+              ...everydaySession.history,
+              { role: 'user' as const, text: transcript },
+              { role: 'model' as const, text: message },
+            ].slice(-6),
           });
           await speak(message);
           setSessionState('listening');
@@ -1086,11 +1112,8 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
 
     const rms = calculateRms(chunk);
 
-    // Barge-in only on real speech, not on silence. Exotel streams
-    // continuously, so silence frames arrive while the bot is
-    // speaking — treating them as barge-in would abort every
-    // greeting immediately (found by the Phase 1 smoke test).
-    if (rms > SILENCE_THRESHOLD && s.state === 'speaking') {
+    // Barge-in only on strong speech above speaker bleed threshold.
+    if (rms > BARGE_IN_THRESHOLD && s.state === 'speaking') {
       bargeIn = true;
       sendExotelClear();
       sendDemoEvent({ type: 'barge_in' });
@@ -1098,6 +1121,9 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
     }
 
     audioBuffer = Buffer.concat([audioBuffer, chunk]);
+    if (!hasSpeech && audioBuffer.length > PRE_ROLL_MAX_BYTES) {
+      audioBuffer = audioBuffer.subarray(audioBuffer.length - PRE_ROLL_MAX_BYTES);
+    }
 
     if (rms > SILENCE_THRESHOLD) {
       // Active speech

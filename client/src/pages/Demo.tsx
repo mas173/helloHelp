@@ -158,7 +158,7 @@ export const Demo: React.FC = () => {
                 placeholder="+919876543210"
               />
               <div style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-muted)', marginTop: 'var(--space-1)' }}>
-                Used to scope voice reminders and trusted-contact escalation (stored masked in logs).
+                Used to save your voice reminders and trusted contacts.
               </div>
             </div>
           )}
@@ -237,7 +237,7 @@ export const Demo: React.FC = () => {
                   Real-time view of the spoken exchange
                 </p>
               </div>
-              <span className="hh-badge hh-badge-neutral">8 kHz PCM • WebSocket</span>
+              <span className="hh-badge hh-badge-neutral">Voice Live</span>
             </div>
             <Transcript entries={transcript} />
           </section>

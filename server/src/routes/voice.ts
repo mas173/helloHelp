@@ -25,6 +25,7 @@ import { checkSafety } from '../pipeline/safety';
 import { detectLanguageFromTranscript } from '../pipeline/language';
 import { decodeBase64Pcm } from '../ws/exotelProtocol';
 import { normalizeExotelPhone, placeExotelCall } from '../reminders/outbound';
+import { getOnlineRtcPeers } from '../ws/webrtcSignaling';
 
 const router = Router();
 const log = logger.child({ component: 'voice-api' });
@@ -146,6 +147,12 @@ router.post('/call/events', (req: Request, res: Response) => {
   }
   log.info({ callId: result.value.callId, event: result.value.event }, 'Call event');
   res.json({ ok: true });
+});
+
+// GET /api/rtc/peers — online WebRTC peers available for browser-to-browser calls.
+router.get('/rtc/peers', (_req: Request, res: Response) => {
+  const peers = getOnlineRtcPeers();
+  res.json({ data: peers, count: peers.length });
 });
 
 // POST /api/call/outbound — place an outbound Exotel call to a mobile number.

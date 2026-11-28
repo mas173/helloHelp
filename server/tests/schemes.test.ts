@@ -1,5 +1,12 @@
 import { describe, it, expect } from 'vitest'
-import { dontKnowMessage, formatSchemeAnswer, isSchemeQuestion } from '../src/pipeline/llm'
+import {
+  buildGeminiHistory,
+  dontKnowMessage,
+  formatSchemeAnswer,
+  isSchemeQuestion,
+  normalizeSchemeKeywords,
+} from '../src/pipeline/llm'
+import { buildCallSummary } from '../src/ws/voiceHandler'
 import type { Scheme } from '../src/db/client'
 
 function scheme(overrides: Partial<Scheme> = {}): Scheme {
@@ -67,5 +74,46 @@ describe('dontKnowMessage', () => {
     expect(msg).toContain("don't have confirmed information")
     expect(msg).toContain('family member')
     expect(msg).toContain('yes or no')
+  })
+})
+
+describe('normalizeSchemeKeywords', () => {
+  it('strips punctuation and expands Devanagari scheme terms', () => {
+    const kw = normalizeSchemeKeywords('वृद्धावस्था पेंशन का स्टेटस?')
+    expect(kw).toContain('vridha')
+    expect(kw).toContain('pension')
+  })
+  it('handles plural English scheme words', () => {
+    const kw = normalizeSchemeKeywords('government schemes for seniors?')
+    expect(kw).toContain('scheme')
+    expect(kw).toContain('senior')
+  })
+})
+
+describe('buildGeminiHistory', () => {
+  it('drops leading model turns, merges consecutive same-role turns, and trims trailing user turn', () => {
+    const out = buildGeminiHistory([
+      { role: 'model', text: 'Greeting' },
+      { role: 'user', text: 'Hi' },
+      { role: 'model', text: 'Reply 1' },
+      { role: 'model', text: 'Confirmation' },
+      { role: 'user', text: 'Next pending' },
+    ])
+    expect(out).toEqual([
+      { role: 'user', parts: [{ text: 'Hi' }] },
+      { role: 'model', parts: [{ text: 'Reply 1\nConfirmation' }] },
+    ])
+  })
+})
+
+describe('buildCallSummary', () => {
+  it('summarizes user queries and assistant reply', () => {
+    const summary = buildCallSummary([
+      { role: 'assistant', text: 'Namaste!', timestamp: '2026-11-29T00:00:00Z' },
+      { role: 'user', text: 'Meri pension kab aayegi?', timestamp: '2026-11-29T00:00:05Z' },
+      { role: 'assistant', text: 'Bank passbook dekhiye ya 14567 par call kijiye.', timestamp: '2026-11-29T00:00:07Z' },
+    ])
+    expect(summary).toContain('Meri pension kab aayegi?')
+    expect(summary).toContain('14567')
   })
 })

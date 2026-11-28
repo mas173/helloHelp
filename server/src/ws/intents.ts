@@ -36,19 +36,26 @@ export const CANCEL_REMINDERS_KEYWORDS = [
 ];
 export const SIMPLIFY_KEYWORDS = [
   'simple mein batao',
+  'simple mein',
+  'simple words',
+  'in simple',
+  'simplify',
   'aasaan bhasha mein',
-  'aasaan',
-  'simple',
-  'samajh nahi aaya',
+  'aasaan bhasha',
+  'aur aasaan',
   'samajh nahi aaya',
   'phir se samjhao',
   'dobara samjhao',
-  'aur aasaan',
 ];
 
 function containsAnyWord(text: string, words: string[]): boolean {
   const lower = text.toLowerCase();
-  return words.some((w) => lower.includes(w));
+  return words.some((w) => {
+    const escaped = w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    // Match whole words/phrases so "basic" does not match "bas"
+    const pattern = new RegExp(`(?:^|[^a-z0-9\\u0900-\\u097F])${escaped}(?:$|[^a-z0-9\\u0900-\\u097F])`, 'i');
+    return pattern.test(lower);
+  });
 }
 
 export function isEndRequest(text: string): boolean {
