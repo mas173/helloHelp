@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest'
 import {
   validateCallEvent,
   validateIncomingCall,
+  validateOutboundCall,
   validateVoiceRespond,
   validateVoiceSpeak,
   validateVoiceTranscribe,
@@ -81,5 +82,17 @@ describe('validateVoiceTranscribe', () => {
     expect(validateVoiceTranscribe({ audioBase64: '!!!' }).ok).toBe(false)
     expect(validateVoiceTranscribe({ audioBase64: Buffer.from([1, 2, 3]).toString('base64') }).ok).toBe(false)
     expect(validateVoiceTranscribe({}).ok).toBe(false)
+  })
+})
+
+describe('validateOutboundCall', () => {
+  it('accepts valid mobile numbers and strips formatting', () => {
+    const r = validateOutboundCall({ to: '+91 98765-43210', customField: 'test-1' })
+    expect(r.ok).toBe(true)
+    if (r.ok) expect(r.value).toEqual({ to: '+919876543210', customField: 'test-1' })
+  })
+  it('rejects missing or invalid phone numbers', () => {
+    expect(validateOutboundCall({}).ok).toBe(false)
+    expect(validateOutboundCall({ to: '12345' }).ok).toBe(false)
   })
 })

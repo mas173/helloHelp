@@ -6,6 +6,24 @@ import logger from '../logger';
 const schedulerLog = logger.child({ component: 'reminder-scheduler' });
 
 /**
+ * Computes the next UTC occurrence for a repeating reminder, or null for one-shot.
+ */
+export function advanceReminderTime(
+  remindAtUtc: string,
+  repeat: Reminder['repeat'],
+  nowMs: number = Date.now()
+): string | null {
+  if (repeat === 'none') return null;
+  const stepMs = (repeat === 'weekly' ? 7 : 1) * 24 * 60 * 60 * 1000;
+  let nextMs = new Date(remindAtUtc).getTime();
+  if (!Number.isFinite(nextMs)) nextMs = nowMs;
+  while (nextMs <= nowMs) {
+    nextMs += stepMs;
+  }
+  return new Date(nextMs).toISOString();
+}
+
+/**
  * Starts the reminder scheduler.
  * Runs every minute; checks for pending reminders due in the next 30 seconds.
  */
@@ -36,28 +54,30 @@ export function startReminderScheduler(): void {
           .from('reminders')
           .update({ status: 'calling' })
           .eq('id', reminder.id)
-          .eq('status', 'pending'); // Only update if still pending
+          .eq('status', 'pending');
 
         if (lockError) {
           schedulerLog.warn({ reminderId: reminder.id, err: lockError }, 'Failed to lock reminder — skipping');
           continue;
         }
 
-        // Trigger outbound call
+        const nextAttempts = reminder.attempts + 1;
+        await supabase
+          .from('reminders')
+          .update({
+            attempts: nextAttempts,
+            last_attempted_at: new Date().toISOString(),
+          })
+          .eq('id', reminder.id);
+
+        // Trigger outbound call; if initiating the call fails immediately,
+        // schedule a retry or mark missed instead of stranding in 'calling'.
         try {
           await makeOutboundCall(reminder);
         } catch (callErr) {
           schedulerLog.error({ reminderId: reminder.id, err: callErr }, 'Outbound call failed');
+          await handleReminderRetry(reminder.id);
         }
-
-        // Update attempts and timestamp regardless of call success/failure
-        await supabase
-          .from('reminders')
-          .update({
-            attempts: reminder.attempts + 1,
-            last_attempted_at: new Date().toISOString(),
-          })
-          .eq('id', reminder.id);
       }
     } catch (err) {
       schedulerLog.error({ err }, 'Unexpected error in reminder scheduler');
@@ -66,7 +86,7 @@ export function startReminderScheduler(): void {
 }
 
 /**
- * Handles retry logic for a reminder when a call was not answered.
+ * Handles retry logic for a reminder when a call was not answered or failed to initiate.
  * - If attempts < 3: retries in 5 minutes
  * - If attempts >= 3: marks as 'missed'
  */

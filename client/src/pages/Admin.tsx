@@ -81,6 +81,8 @@ export const Admin: React.FC = () => {
     priority: '1',
     consent: true,
   })
+  const [outboundTo, setOutboundTo] = useState('')
+  const [callingOutbound, setCallingOutbound] = useState(false)
 
   const headers = useCallback((key: string) => ({ 'x-api-key': key }), [])
 
@@ -343,6 +345,37 @@ export const Admin: React.FC = () => {
       return
     }
     await fetchTab(apiKey, 'contacts', safetyFilter)
+  }
+
+  const placeTestCall = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!outboundTo.trim()) return
+    setError(null)
+    setNotice(null)
+    setCallingOutbound(true)
+    try {
+      const res = await fetch('/api/call/outbound', {
+        method: 'POST',
+        headers: { ...headers(apiKey), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ to: outboundTo.trim() }),
+      })
+      const data = await res.json().catch(() => ({})) as {
+        callSid?: string
+        toMasked?: string
+        status?: string
+        message?: string
+        error?: string
+      }
+      if (!res.ok) {
+        throw new Error(data.message || data.error || `HTTP ${res.status}`)
+      }
+      setNotice(`Outbound Exotel call queued to ${data.toMasked || outboundTo} (CallSid: ${data.callSid}, status: ${data.status}).`)
+      setOutboundTo('')
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Outbound call failed')
+    } finally {
+      setCallingOutbound(false)
+    }
   }
 
   const getSafetyBadge = (flag: string | null) => {
@@ -703,7 +736,45 @@ export const Admin: React.FC = () => {
               </table>
             </div>
           ) : activeTab === 'reminders' ? (
-            <div className="hh-table-wrap">
+            <div>
+              <form
+                onSubmit={placeTestCall}
+                style={{
+                  display: 'flex',
+                  alignItems: 'flex-end',
+                  gap: 'var(--space-3)',
+                  flexWrap: 'wrap',
+                  padding: 'var(--space-4) var(--space-5)',
+                  borderBottom: '1px solid var(--color-border)',
+                  background: 'var(--color-bg)',
+                }}
+              >
+                <div style={{ flex: '1 1 240px', maxWidth: 320 }}>
+                  <label htmlFor="outbound-call-phone" className="hh-label">
+                    Test Exotel Outbound Call (Mobile Number)
+                  </label>
+                  <input
+                    id="outbound-call-phone"
+                    type="tel"
+                    className="hh-input hh-mono"
+                    placeholder="e.g. 09876543210 or +919876543210"
+                    value={outboundTo}
+                    onChange={(e) => setOutboundTo(e.target.value)}
+                    required
+                  />
+                </div>
+                <button
+                  type="submit"
+                  className="hh-btn hh-btn-primary"
+                  disabled={callingOutbound || !outboundTo.trim()}
+                >
+                  {callingOutbound ? 'Dialing...' : 'Place Outbound Call'}
+                </button>
+                <span className="hh-muted" style={{ fontSize: 'var(--text-xs)' }}>
+                  Calls the mobile number via Exotel and routes to your configured Exotel App ID.
+                </span>
+              </form>
+              <div className="hh-table-wrap">
               <table className="hh-table">
                 <thead>
                   <tr>
@@ -740,6 +811,7 @@ export const Admin: React.FC = () => {
                   )}
                 </tbody>
               </table>
+              </div>
             </div>
           ) : activeTab === 'contacts' ? (
             <div style={{ padding: 'var(--space-5)' }}>
