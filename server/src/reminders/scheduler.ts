@@ -3,6 +3,7 @@ import { config } from '../config';
 import { supabase, Reminder } from '../db/client';
 import { makeOutboundCall, normalizeExotelPhone } from './outbound';
 import { sessionManager } from '../ws/sessionManager';
+import { emitReminderAlarm } from '../routes/reminderStream';
 import logger from '../logger';
 
 const schedulerLog = logger.child({ component: 'reminder-scheduler' });
@@ -23,6 +24,18 @@ export function advanceReminderTime(
     nextMs += stepMs;
   }
   return new Date(nextMs).toISOString();
+}
+
+async function markReminderDelivered(reminder: Reminder): Promise<void> {
+  const nextTime = advanceReminderTime(reminder.remind_at_utc, reminder.repeat);
+  if (nextTime) {
+    await supabase
+      .from('reminders')
+      .update({ status: 'pending', attempts: 0, remind_at_utc: nextTime })
+      .eq('id', reminder.id);
+  } else {
+    await supabase.from('reminders').update({ status: 'called' }).eq('id', reminder.id);
+  }
 }
 
 /**
@@ -72,39 +85,63 @@ export function startReminderScheduler(): void {
           })
           .eq('id', reminder.id);
 
-        // If the caller is currently active on /demo or /webrtc and either Exotel
-        // is not configured or the caller ID is a non-PSTN WebRTC name, deliver live.
+        // 1. Always speak the reminder live if the user is currently connected
+        // in an active voice session (/demo or /webrtc).
         const activeSession = sessionManager.findActiveByCaller(
           reminder.phone_masked,
           reminder.phone_raw
         );
-        const pstnDigits = normalizeExotelPhone(reminder.phone_raw).replace(/\D/g, '');
-        const canPlaceExotel = config.providers.exotel && pstnDigits.length >= 10;
-
-        if (activeSession?.deliverReminder && !canPlaceExotel) {
+        if (activeSession?.deliverReminder) {
           const delivered = await activeSession.deliverReminder(reminder.task);
           if (delivered) {
-            const nextTime = advanceReminderTime(reminder.remind_at_utc, reminder.repeat);
-            if (nextTime) {
-              await supabase
-                .from('reminders')
-                .update({ status: 'pending', attempts: 0, remind_at_utc: nextTime })
-                .eq('id', reminder.id);
-            } else {
-              await supabase.from('reminders').update({ status: 'called' }).eq('id', reminder.id);
-            }
-            schedulerLog.info({ reminderId: reminder.id }, 'Reminder delivered live in active browser session');
+            await markReminderDelivered(reminder);
+            schedulerLog.info({ reminderId: reminder.id }, 'Reminder delivered live in active voice session');
             continue;
           }
         }
 
-        // Trigger outbound call; if initiating the call fails immediately,
-        // schedule a retry or mark missed instead of stranding in 'calling'.
-        try {
-          await makeOutboundCall(reminder);
-        } catch (callErr) {
-          schedulerLog.error({ reminderId: reminder.id, err: callErr }, 'Outbound call failed');
-          await handleReminderRetry(reminder.id);
+        // 2. User is not connected on a voice call — show pop-up alarm via SSE
+        // if they have the app open in a browser.
+        const alarmSentCount = emitReminderAlarm(reminder);
+        const pstnDigits = normalizeExotelPhone(reminder.phone_raw).replace(/\D/g, '');
+        const canPlaceExotel = config.providers.exotel && pstnDigits.length >= 10;
+
+        if (alarmSentCount > 0) {
+          if (canPlaceExotel) {
+            try {
+              await makeOutboundCall(reminder);
+              continue;
+            } catch (callErr) {
+              schedulerLog.warn(
+                { reminderId: reminder.id, err: callErr },
+                'Exotel outbound call failed after browser alarm; marking delivered without snoozing'
+              );
+            }
+          }
+          await markReminderDelivered(reminder);
+          schedulerLog.info({ reminderId: reminder.id, alarmSentCount }, 'Reminder delivered as browser alarm');
+          continue;
+        }
+
+        // 3. No active voice session and no open browser SSE tab.
+        if (canPlaceExotel) {
+          try {
+            await makeOutboundCall(reminder);
+          } catch (callErr) {
+            schedulerLog.error({ reminderId: reminder.id, err: callErr }, 'Outbound call failed');
+            await handleReminderRetry(reminder.id);
+          }
+        } else {
+          // Never snooze remind_at_utc when Exotel is not configured; preserve the
+          // original scheduled time and mark missed.
+          await supabase
+            .from('reminders')
+            .update({ status: 'missed' })
+            .eq('id', reminder.id);
+          schedulerLog.warn(
+            { reminderId: reminder.id },
+            'No active session or browser tab and Exotel not configured — marked missed without snoozing'
+          );
         }
       }
     } catch (err) {

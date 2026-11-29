@@ -29,6 +29,29 @@ export interface IncomingRtcCall {
 }
 
 const AI_AGENT_PEER_ID = 'hellohelp-ai'
+const RTC_ONLINE_KEY = 'hellohelp_rtc_online'
+const RTC_AI_CALL_KEY = 'hellohelp_rtc_ai_call'
+const RTC_AI_TRANSCRIPT_KEY = 'hellohelp_rtc_ai_transcript'
+
+function loadSavedAiTranscript(): RtcChatEntry[] {
+  try {
+    if (sessionStorage.getItem(RTC_AI_CALL_KEY) !== 'true') return []
+    const raw = sessionStorage.getItem(RTC_AI_TRANSCRIPT_KEY)
+    if (!raw) return []
+    const parsed = JSON.parse(raw) as Array<{
+      id: string
+      speaker: 'user' | 'assistant'
+      text: string
+      timestamp: string
+    }>
+    return parsed.map((item) => ({
+      ...item,
+      timestamp: new Date(item.timestamp),
+    }))
+  } catch {
+    return []
+  }
+}
 
 const RTC_CONFIG: RTCConfiguration = {
   iceServers: [
@@ -46,9 +69,10 @@ export function useRtcCall() {
   const [isMuted, setIsMuted] = useState(false)
   const [durationSeconds, setDurationSeconds] = useState(0)
   const [error, setError] = useState<string | null>(null)
+  const initialAiTranscript = loadSavedAiTranscript()
   const [isAiCall, setIsAiCall] = useState(false)
   const [aiPhase, setAiPhase] = useState<AiCallPhase>('idle')
-  const [aiTranscript, setAiTranscript] = useState<RtcChatEntry[]>([])
+  const [aiTranscript, setAiTranscript] = useState<RtcChatEntry[]>(initialAiTranscript)
 
   const wsRef = useRef<WebSocket | null>(null)
   const pcRef = useRef<RTCPeerConnection | null>(null)
@@ -66,11 +90,23 @@ export function useRtcCall() {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const aiProcessorRef = useRef<any>(null)
   const aiSourceRef = useRef<MediaStreamAudioSourceNode | null>(null)
+  const aiAnalyserRef = useRef<AnalyserNode | null>(null)
   const aiMuteGainRef = useRef<GainNode | null>(null)
   const aiNextPlayTimeRef = useRef<number>(0)
   const aiActiveSourcesRef = useRef<Set<AudioBufferSourceNode>>(new Set())
   const isMutedRef = useRef<boolean>(false)
-  const chatEntryIdRef = useRef<number>(0)
+  const chatEntryIdRef = useRef<number>(initialAiTranscript.length)
+  const aiReconnectRef = useRef<boolean>(false)
+
+  useEffect(() => {
+    try {
+      if (aiTranscript.length > 0 && sessionStorage.getItem(RTC_AI_CALL_KEY) === 'true') {
+        sessionStorage.setItem(RTC_AI_TRANSCRIPT_KEY, JSON.stringify(aiTranscript))
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }, [aiTranscript])
 
   const stopTimer = useCallback(() => {
     if (timerRef.current !== null) {
@@ -113,6 +149,7 @@ export function useRtcCall() {
       aiSourceRef.current.disconnect()
       aiSourceRef.current = null
     }
+    aiAnalyserRef.current = null
     if (aiCaptureCtxRef.current) {
       aiCaptureCtxRef.current.close().catch(() => {})
       aiCaptureCtxRef.current = null
@@ -195,9 +232,14 @@ export function useRtcCall() {
   }, [stopAiVoiceSession, stopTimer])
 
   const startAiVoiceSession = useCallback(async (callerId: string) => {
+    const isReconnect = aiReconnectRef.current
+    aiReconnectRef.current = false
     setIsAiCall(true)
     setAiPhase('connecting')
-    setAiTranscript([])
+    if (!isReconnect) {
+      sessionStorage.removeItem(RTC_AI_TRANSCRIPT_KEY)
+      setAiTranscript([])
+    }
 
     const stream = localStreamRef.current || (await getCleanMicStream())
     localStreamRef.current = stream
@@ -211,7 +253,7 @@ export function useRtcCall() {
     aiNextPlayTimeRef.current = 0
 
     const wsProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-    const voiceUrl = `${wsProtocol}//${window.location.host}/ws/voice?phone=${encodeURIComponent(callerId)}&channel=webrtc`
+    const voiceUrl = `${wsProtocol}//${window.location.host}/ws/voice?phone=${encodeURIComponent(callerId)}&channel=webrtc${isReconnect ? '&reconnect=1' : ''}`
     const voiceWs = new WebSocket(voiceUrl)
     aiWsRef.current = voiceWs
     voiceWs.binaryType = 'arraybuffer'
@@ -244,6 +286,8 @@ export function useRtcCall() {
         } else if (msg.type === 'error') {
           setError(String(msg.message || 'AI voice error'))
         } else if (msg.type === 'end') {
+          sessionStorage.removeItem(RTC_AI_CALL_KEY)
+          sessionStorage.removeItem(RTC_AI_TRANSCRIPT_KEY)
           cleanupPeerConnection()
         }
       } catch {
@@ -251,7 +295,11 @@ export function useRtcCall() {
       }
     }
 
-    voiceWs.onclose = () => {
+    voiceWs.onclose = (event) => {
+      if (event.reason === 'Server shutting down') {
+        sessionStorage.removeItem(RTC_AI_CALL_KEY)
+        sessionStorage.removeItem(RTC_AI_TRANSCRIPT_KEY)
+      }
       if (aiWsRef.current === voiceWs) {
         cleanupPeerConnection()
       }
@@ -276,8 +324,24 @@ export function useRtcCall() {
       await captureCtx.resume().catch(() => {})
     }
 
+    if (captureCtx.state === 'suspended' || aiPlaybackCtxRef.current?.state === 'suspended') {
+      const resumeOnGesture = () => {
+        aiCaptureCtxRef.current?.resume().catch(() => {})
+        aiPlaybackCtxRef.current?.resume().catch(() => {})
+        window.removeEventListener('pointerdown', resumeOnGesture)
+        window.removeEventListener('keydown', resumeOnGesture)
+      }
+      window.addEventListener('pointerdown', resumeOnGesture, { once: true })
+      window.addEventListener('keydown', resumeOnGesture, { once: true })
+    }
+
+    const analyser = captureCtx.createAnalyser()
+    analyser.fftSize = 256
+    aiAnalyserRef.current = analyser
+
     const source = captureCtx.createMediaStreamSource(stream)
     aiSourceRef.current = source
+    source.connect(analyser)
     // eslint-disable-next-line @typescript-eslint/no-deprecated
     const processor = captureCtx.createScriptProcessor(4096, 1, 1)
     aiProcessorRef.current = processor
@@ -390,6 +454,7 @@ export function useRtcCall() {
         wsRef.current = null
       }
 
+      sessionStorage.setItem(RTC_ONLINE_KEY, 'true')
       const wsProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
       const wsUrl = `${wsProtocol}//${window.location.host}/ws/rtc?peerId=${encodeURIComponent(trimmed)}`
       const ws = new WebSocket(wsUrl)
@@ -456,7 +521,12 @@ export function useRtcCall() {
         }
       }
 
-      ws.onclose = () => {
+      ws.onclose = (event) => {
+        if (event.reason === 'Server shutting down') {
+          sessionStorage.removeItem(RTC_ONLINE_KEY)
+          sessionStorage.removeItem(RTC_AI_CALL_KEY)
+          sessionStorage.removeItem(RTC_AI_TRANSCRIPT_KEY)
+        }
         if (wsRef.current === ws) {
           wsRef.current = null
         }
@@ -472,7 +542,7 @@ export function useRtcCall() {
     [cleanupPeerConnection, flushPendingCandidates, sendSignal, startTimer]
   )
 
-  const disconnect = useCallback(() => {
+  const teardown = useCallback(() => {
     cleanupPeerConnection()
     if (wsRef.current) {
       wsRef.current.close()
@@ -482,8 +552,15 @@ export function useRtcCall() {
     setOnlinePeers([])
   }, [cleanupPeerConnection])
 
+  const disconnect = useCallback(() => {
+    sessionStorage.removeItem(RTC_ONLINE_KEY)
+    sessionStorage.removeItem(RTC_AI_CALL_KEY)
+    sessionStorage.removeItem(RTC_AI_TRANSCRIPT_KEY)
+    teardown()
+  }, [teardown])
+
   const startCall = useCallback(
-    async (targetPeerId: string, callerName?: string) => {
+    async (targetPeerId: string, callerName?: string, isReconnect = false) => {
       setError(null)
       const target = targetPeerId.trim()
       if (!target) {
@@ -493,6 +570,8 @@ export function useRtcCall() {
       try {
         setCallState('calling')
         if (target.toLowerCase() === AI_AGENT_PEER_ID) {
+          aiReconnectRef.current = isReconnect
+          sessionStorage.setItem(RTC_AI_CALL_KEY, 'true')
           const stream = await getMicStream()
           localStreamRef.current = stream
           remotePeerRef.current = AI_AGENT_PEER_ID
@@ -556,6 +635,8 @@ export function useRtcCall() {
   }, [cleanupPeerConnection, incomingCall, sendSignal])
 
   const hangup = useCallback(() => {
+    sessionStorage.removeItem(RTC_AI_CALL_KEY)
+    sessionStorage.removeItem(RTC_AI_TRANSCRIPT_KEY)
     const target = remotePeerRef.current || incomingCall?.from
     if (target) {
       try {
@@ -580,9 +661,9 @@ export function useRtcCall() {
 
   useEffect(() => {
     return () => {
-      disconnect()
+      teardown()
     }
-  }, [disconnect])
+  }, [teardown])
 
   return {
     registeredId,
@@ -596,6 +677,7 @@ export function useRtcCall() {
     isAiCall,
     aiPhase,
     aiTranscript,
+    aiAnalyserRef,
     remoteAudioRef,
     setError,
     connect,

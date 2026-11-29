@@ -1,18 +1,19 @@
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { useRtcCall, type AiCallPhase } from '../hooks/useRtcCall'
 import { Transcript } from '../components/Transcript'
+import WaveAnimation from '../components/WaveAnimation'
 
 const AI_AGENT_ID = 'hellohelp-ai'
 
-const AI_PHASE_LABEL: Record<AiCallPhase, string> = {
-  idle: 'Ready',
-  connecting: 'Connecting to AI Agent...',
-  greeting: 'AI Greeting...',
-  listening: 'Listening — Speak now',
-  thinking: 'Thinking...',
-  speaking: 'AI Speaking...',
-  ended: 'Call Ended',
+const AI_PHASE_META: Record<AiCallPhase, { label: string; badgeClass: string }> = {
+  idle: { label: 'तैयार है • Ready', badgeClass: 'hh-badge hh-badge-neutral' },
+  connecting: { label: 'जोड़ रहे हैं... • Connecting', badgeClass: 'hh-badge hh-badge-warning' },
+  greeting: { label: 'नमस्ते! • Greeting', badgeClass: 'hh-badge hh-badge-info' },
+  listening: { label: 'सुन रहा हूँ... बोलिए • Listening', badgeClass: 'hh-badge hh-badge-info' },
+  thinking: { label: 'सोच रहा हूँ... • Thinking', badgeClass: 'hh-badge hh-badge-warning' },
+  speaking: { label: 'बोल रहा हूँ... • AI Speaking', badgeClass: 'hh-badge hh-badge-brand' },
+  ended: { label: 'कॉल समाप्त • Call Ended', badgeClass: 'hh-badge hh-badge-neutral' },
 }
 
 function formatDuration(totalSeconds: number): string {
@@ -38,6 +39,7 @@ export const WebRtcCall: React.FC = () => {
     isAiCall,
     aiPhase,
     aiTranscript,
+    aiAnalyserRef,
     remoteAudioRef,
     setError,
     connect,
@@ -49,20 +51,51 @@ export const WebRtcCall: React.FC = () => {
     toggleMute,
   } = useRtcCall()
 
+  const autoConnectedRef = useRef(false)
+  const autoAiResumedRef = useRef(false)
+
   useEffect(() => {
     const prefill = searchParams.get('to')
     if (prefill) setTargetId(prefill)
   }, [searchParams])
 
+  // Auto-reconnect signaling on page refresh if user was previously online
+  useEffect(() => {
+    if (autoConnectedRef.current) return
+    if (sessionStorage.getItem('hellohelp_rtc_online') === 'true') {
+      const savedId = (sessionStorage.getItem('hellohelp_rtc_id') || myId).trim()
+      if (savedId) {
+        autoConnectedRef.current = true
+        connect(savedId)
+      }
+    }
+  }, [connect, myId])
+
+  // Auto-resume AI call on page refresh if user was in an active AI call
+  useEffect(() => {
+    if (!registeredId || autoAiResumedRef.current) return
+    if (sessionStorage.getItem('hellohelp_rtc_ai_call') === 'true' && callState === 'idle') {
+      autoAiResumedRef.current = true
+      startCall(AI_AGENT_ID, registeredId, true)
+    }
+  }, [callState, registeredId, startCall])
+
   const handleRegister = (e: React.FormEvent) => {
     e.preventDefault()
     if (!myId.trim()) return
+    if ('Notification' in window && Notification.permission === 'default') {
+      Notification.requestPermission().catch(() => {})
+    }
     sessionStorage.setItem('hellohelp_rtc_id', myId.trim())
+    window.dispatchEvent(new Event('hellohelp:caller-updated'))
     connect(myId.trim())
   }
 
   const handleDial = (e: React.FormEvent) => {
     e.preventDefault()
+    if ('Notification' in window && Notification.permission === 'default') {
+      Notification.requestPermission().catch(() => {})
+    }
     startCall(targetId, registeredId || myId)
   }
 
@@ -221,6 +254,19 @@ export const WebRtcCall: React.FC = () => {
                   </span>
                 </div>
 
+                {isAiCall && (
+                  <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 'var(--space-2)', paddingTop: 'var(--space-2)' }}>
+                    <span className={AI_PHASE_META[aiPhase].badgeClass} style={{ fontSize: 'var(--text-sm)', padding: '6px 14px' }}>
+                      ● {AI_PHASE_META[aiPhase].label}
+                    </span>
+                    <WaveAnimation
+                      isActive={aiPhase === 'listening' || aiPhase === 'speaking' || aiPhase === 'greeting'}
+                      color={aiPhase === 'speaking' ? '#ea580c' : '#0284c7'}
+                      analyserNode={aiPhase === 'listening' ? aiAnalyserRef.current || undefined : undefined}
+                    />
+                  </div>
+                )}
+
                 <div style={{ display: 'flex', gap: 'var(--space-2)' }}>
                   {callState === 'connected' && (
                     <button type="button" className="hh-btn hh-btn-secondary" onClick={toggleMute}>
@@ -247,10 +293,12 @@ export const WebRtcCall: React.FC = () => {
                 <div>
                   <h2 className="hh-section-title">HelloHelp AI Conversation</h2>
                   <p className="hh-muted" style={{ margin: '2px 0 0 0' }}>
-                    {AI_PHASE_LABEL[aiPhase]}
+                    {AI_PHASE_META[aiPhase].label}
                   </p>
                 </div>
-                <span className="hh-badge hh-badge-brand">AI Live</span>
+                <span className={AI_PHASE_META[aiPhase].badgeClass}>
+                  ● {AI_PHASE_META[aiPhase].label}
+                </span>
               </div>
               <Transcript
                 entries={aiTranscript.map((e) => ({

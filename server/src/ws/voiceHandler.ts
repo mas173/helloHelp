@@ -78,13 +78,14 @@ import {
 // ─── Constants ────────────────────────────────────────────────────────────────
 
 const SILENCE_THRESHOLD = 300;
-const BARGE_IN_THRESHOLD = 600;
+const BARGE_IN_THRESHOLD = 800;
 const PRE_ROLL_MAX_BYTES = 8000; // 0.5s at 8kHz 16-bit mono
-const END_OF_SPEECH_MS = 1500;
-const ABSOLUTE_SILENCE_MS = 12000;
+const END_OF_SPEECH_MS = 1100;
+const ABSOLUTE_SILENCE_MS = 25000;
 
 const GREETING = 'Namaste! Main HelloHelp hoon, ek AI sahayak. Aap kya poochna chahte hain?';
-const SILENCE_PROMPT = 'Kya aap wahan hain? Aap boliye.';
+const SILENCE_PROMPT_HI = 'Kya aap wahan hain? Aap boliye.';
+const SILENCE_PROMPT_EN = 'Are you still there? Please go ahead.';
 const GOODBYE = 'Dhanyavaad, apna khayal rakhiye.';
 const ERROR_MSG = 'Maaf kijiye, abhi dikkat hai. Thodi der baad call kijiye.';
 const LANGUAGE_ASK_PROMPT = 'Aap Hindi mein baat karna pasand karenge ya English mein?';
@@ -171,6 +172,7 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
   // session and no greeting — the greeting starts on `start`.
   let callId = url.searchParams.get('callId') ?? `call_${Date.now()}`;
   let phoneRaw = url.searchParams.get('phone') ?? 'unknown';
+  const isReconnect = url.searchParams.get('reconnect') === '1';
   let log = createCallLogger(callId, '***');
 
   // Exotel stream state (null until `start`).
@@ -230,8 +232,11 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
   let hasSpeech = false;
   let endOfSpeechTimer: NodeJS.Timeout | null = null;
   let absoluteSilenceTimer: NodeJS.Timeout | null = null;
+  let playbackStateTimer: NodeJS.Timeout | null = null;
   let bargeIn = false;
   let processingUtterance = false;
+  let queuedUtterance: Buffer | null = null;
+  let playbackEndsAt = 0;
   let callSaved = false;
 
   // ── Helpers ──
@@ -253,9 +258,28 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
     ws.send(JSON.stringify(payload));
   }
 
+  function clearPlaybackStateTimer() {
+    if (playbackStateTimer) {
+      clearTimeout(playbackStateTimer);
+      playbackStateTimer = null;
+    }
+  }
+
   function setSessionState(state: SessionStatus, extra?: Partial<SessionState>): void {
+    // Keep visual 'speaking' / 'greeting' state active while TTS audio is still playing
+    // on the caller's speaker, unless explicitly ended by barge-in or playback timer.
+    if (state === 'listening' && playbackStateTimer !== null && extra?.isSpeaking !== false) {
+      return;
+    }
     sessionManager.updateSession(callId, { state, ...extra });
     sendDemoEvent({ type: 'state', state });
+  }
+
+  function clearAbsoluteSilenceTimer() {
+    if (absoluteSilenceTimer) {
+      clearTimeout(absoluteSilenceTimer);
+      absoluteSilenceTimer = null;
+    }
   }
 
   function resetSilenceTimers() {
@@ -263,27 +287,35 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
       clearTimeout(endOfSpeechTimer);
       endOfSpeechTimer = null;
     }
-    if (absoluteSilenceTimer) {
-      clearTimeout(absoluteSilenceTimer);
-      absoluteSilenceTimer = null;
-    }
+    clearAbsoluteSilenceTimer();
+    clearPlaybackStateTimer();
   }
 
-  function startAbsoluteSilenceTimer() {
-    if (absoluteSilenceTimer) return;
+  function startAbsoluteSilenceTimer(delayMs: number = ABSOLUTE_SILENCE_MS) {
+    clearAbsoluteSilenceTimer();
+    const s = sessionManager.getSession(callId);
+    if (!s || s.state === 'ended' || s.state === 'thinking' || s.state === 'speaking' || processingUtterance) {
+      return;
+    }
     absoluteSilenceTimer = setTimeout(async () => {
-      const s = sessionManager.getSession(callId);
-      if (!s || s.state === 'ended') return;
-
-      if (s.silencePromptCount >= 2) {
-        await speakAndMaybeEnd(GOODBYE, true);
+      absoluteSilenceTimer = null;
+      const cur = sessionManager.getSession(callId);
+      if (!cur || cur.state !== 'listening' || processingUtterance || hasSpeech || Date.now() < playbackEndsAt) {
         return;
       }
-      sessionManager.updateSession(callId, { silencePromptCount: s.silencePromptCount + 1 });
-      await speak(SILENCE_PROMPT);
-      absoluteSilenceTimer = null;
-      startAbsoluteSilenceTimer();
-    }, ABSOLUTE_SILENCE_MS);
+
+      if (cur.silencePromptCount >= 2) {
+        if (exotelMode) {
+          await speakAndMaybeEnd(GOODBYE, true);
+        }
+        // Browser Demo / WebRTC sessions stay connected indefinitely until
+        // the user disconnects or the server restarts.
+        return;
+      }
+      sessionManager.updateSession(callId, { silencePromptCount: cur.silencePromptCount + 1 });
+      const prompt = cur.language === 'en' ? SILENCE_PROMPT_EN : SILENCE_PROMPT_HI;
+      await speak(prompt);
+    }, Math.max(1000, delayMs));
   }
 
   function sendPcm(pcm: Buffer) {
@@ -380,26 +412,27 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
       );
     }
     try {
-      sessionManager.updateSession(callId, { state: 'greeting' });
-      await speak(GREETING);
+      await speak(GREETING, 'greeting');
       sendExotelMark(GREETING_MARK_NAME);
       setSessionState('listening');
-      startAbsoluteSilenceTimer();
     } catch (err) {
       log.error({ msg: 'Greeting failed', err });
     }
   }
 
-  async function speak(text: string): Promise<void> {
+  async function speak(text: string, visualState: 'speaking' | 'greeting' = 'speaking'): Promise<void> {
     const s = sessionManager.getSession(callId);
     if (!s || s.state === 'ended') return;
 
-    setSessionState('speaking', { isSpeaking: true });
+    clearAbsoluteSilenceTimer();
+    clearPlaybackStateTimer();
+    setSessionState(visualState, { isSpeaking: true });
     bargeIn = false;
     recordChatTurn('assistant', text);
     sendDemoEvent({ type: 'transcript', speaker: 'assistant', text, isFinal: true });
 
     const sentences = splitIntoSentences(text);
+    let totalPcmBytes = 0;
     try {
       await synthesizeStream(
         sentences,
@@ -407,6 +440,7 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
         resolveTtsLanguageCode(s.language),
         (pcm: Buffer) => {
           if (bargeIn) return; // abort on barge-in
+          totalPcmBytes += pcm.length;
           sendPcm(pcm);
         },
         callId
@@ -421,16 +455,33 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
       });
     }
 
-    if (!bargeIn) {
+    const playbackDurationMs = bargeIn ? 0 : Math.ceil((totalPcmBytes / 16000) * 1000);
+    playbackEndsAt = Date.now() + playbackDurationMs;
+
+    if (bargeIn || playbackDurationMs === 0) {
       setSessionState('listening', { isSpeaking: false });
+      startAbsoluteSilenceTimer(ABSOLUTE_SILENCE_MS);
     } else {
-      sessionManager.updateSession(callId, { isSpeaking: false });
+      // Keep the visual 'speaking'/'greeting' badge and animation active while
+      // the audio plays in the caller's browser, then switch to 'listening'.
+      playbackStateTimer = setTimeout(() => {
+        playbackStateTimer = null;
+        const cur = sessionManager.getSession(callId);
+        if (!cur || cur.state === 'ended' || cur.state === 'thinking') return;
+        setSessionState('listening', { isSpeaking: false });
+        startAbsoluteSilenceTimer(ABSOLUTE_SILENCE_MS);
+      }, playbackDurationMs);
     }
   }
 
   async function speakAndMaybeEnd(text: string, end = false): Promise<void> {
     await speak(text);
     if (end) {
+      clearAbsoluteSilenceTimer();
+      const waitMs = Math.max(0, Math.min(playbackEndsAt - Date.now() + 250, 4500));
+      if (waitMs > 0) {
+        await new Promise((r) => setTimeout(r, waitMs));
+      }
       setSessionState('ended');
       sendDemoEvent({ type: 'end' });
       ws.close();
@@ -569,8 +620,13 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
   }
 
   async function processUtterance(utterancePcm: Buffer): Promise<void> {
-    if (processingUtterance) return;
+    if (processingUtterance) {
+      queuedUtterance = utterancePcm;
+      return;
+    }
     processingUtterance = true;
+    clearAbsoluteSilenceTimer();
+    clearPlaybackStateTimer();
 
     const s = sessionManager.getSession(callId);
     if (!s || s.state === 'ended') {
@@ -1049,14 +1105,20 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
       const timeNote = `Current time: ${getIstTimeString()}`;
       const contextNote = schemeContext ? `${timeNote}\n${schemeContext}` : timeNote;
 
-      // 11. LLM
+      // 11. LLM (reminder turns use function calling; general queries use Google Search grounding)
+      const lastModelMsg = [...updatedSession.history].reverse().find((t) => t.role === 'model')?.text ?? '';
+      const isReminderTurn =
+        isCreateReminderRequest(transcript) ||
+        /kis samay|what time|reminder/i.test(lastModelMsg);
+
       let llmResponse;
       try {
         llmResponse = await generateResponse(
           transcript,
           updatedSession.history,
           contextNote,
-          callId
+          callId,
+          { allowReminderTool: isReminderTurn, enableSearch: !isReminderTurn }
         );
         if (llmResponse.usage) addGeminiUsage(llmResponse.usage);
       } catch (err) {
@@ -1066,7 +1128,6 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
         });
         await speak(ERROR_MSG);
         setSessionState('listening');
-        processingUtterance = false;
         return;
       }
 
@@ -1121,7 +1182,6 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
           });
           await speak(askTime);
           setSessionState('listening');
-          processingUtterance = false;
           return;
         }
 
@@ -1133,7 +1193,6 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
         });
         await speak(confirmation);
         setSessionState('listening');
-        processingUtterance = false;
         return;
       }
 
@@ -1148,6 +1207,13 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
       setSessionState('listening');
     } finally {
       processingUtterance = false;
+      if (queuedUtterance) {
+        const nextUtterance = queuedUtterance;
+        queuedUtterance = null;
+        processUtterance(nextUtterance).catch((e) =>
+          log.error({ msg: 'queued utterance error', e })
+        );
+      }
     }
   }
 
@@ -1157,16 +1223,19 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
   // Exotel mode: the greeting waits for the `start` event, which
   // carries the caller's number and the stream_sid.
   if (!exotelMode) {
-    (async () => {
-      try {
-        setSessionState('greeting');
-        await speak(GREETING);
-        setSessionState('listening');
-        startAbsoluteSilenceTimer();
-      } catch (err) {
-        log.error({ msg: 'Greeting failed', err });
-      }
-    })().catch(err => log.error({ msg: 'Startup error', err }));
+    if (isReconnect) {
+      setSessionState('listening', { isSpeaking: false });
+      startAbsoluteSilenceTimer(ABSOLUTE_SILENCE_MS);
+    } else {
+      (async () => {
+        try {
+          await speak(GREETING, 'greeting');
+          setSessionState('listening');
+        } catch (err) {
+          log.error({ msg: 'Greeting failed', err });
+        }
+      })().catch(err => log.error({ msg: 'Startup error', err }));
+    }
   }
 
   // ── Incoming audio (shared by demo binary PCM and Exotel media) ──
@@ -1176,10 +1245,13 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
     if (!s || s.state === 'ended') return;
 
     const rms = calculateRms(chunk);
+    const speakerActive = s.state === 'speaking' || s.state === 'greeting' || Date.now() < playbackEndsAt;
 
     // Barge-in only on strong speech above speaker bleed threshold.
-    if (rms > BARGE_IN_THRESHOLD && s.state === 'speaking') {
+    if (rms > BARGE_IN_THRESHOLD && speakerActive) {
       bargeIn = true;
+      playbackEndsAt = 0;
+      clearPlaybackStateTimer();
       sendExotelClear();
       sendDemoEvent({ type: 'barge_in' });
       setSessionState('listening', { isSpeaking: false });
@@ -1190,17 +1262,13 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
       audioBuffer = audioBuffer.subarray(audioBuffer.length - PRE_ROLL_MAX_BYTES);
     }
 
-    if (rms > SILENCE_THRESHOLD) {
+    const activeThreshold = speakerActive && !hasSpeech ? BARGE_IN_THRESHOLD : SILENCE_THRESHOLD;
+
+    if (rms > activeThreshold) {
       // Active speech
       hasSpeech = true;
       speechBuffer = audioBuffer; // capture up to now
       resetSilenceTimers();
-
-      // Restart absolute silence timer (we have speech activity)
-      if (absoluteSilenceTimer) {
-        clearTimeout(absoluteSilenceTimer);
-        absoluteSilenceTimer = null;
-      }
       sessionManager.updateSession(callId, { silencePromptCount: 0 });
     } else {
       // Silence
@@ -1212,16 +1280,19 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
           audioBuffer = Buffer.alloc(0);
           speechBuffer = Buffer.alloc(0);
           hasSpeech = false;
-          startAbsoluteSilenceTimer();
           processUtterance(capturedBuffer).catch(err =>
             log.error({ msg: 'processUtterance async error', err })
           );
         }, END_OF_SPEECH_MS);
-      } else if (!hasSpeech) {
-        // Pure silence from start — ensure absolute silence timer running
-        if (!absoluteSilenceTimer) {
-          startAbsoluteSilenceTimer();
-        }
+      } else if (
+        !hasSpeech &&
+        !absoluteSilenceTimer &&
+        s.state === 'listening' &&
+        !processingUtterance &&
+        Date.now() >= playbackEndsAt
+      ) {
+        // Only start silence countdown when genuinely idle after audio playback finishes
+        startAbsoluteSilenceTimer();
       }
     }
   }

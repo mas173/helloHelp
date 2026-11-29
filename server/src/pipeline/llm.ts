@@ -39,17 +39,36 @@ export interface LlmResponse {
 
 // ─── System Prompt ──────────────────────────────────────────────────────────
 
-const SYSTEM_PROMPT = `You are HelloHelp, a warm, knowledgeable, and helpful male AI voice assistant ("AI sahayak") for elderly Indians and their families.
+const SYSTEM_PROMPT = `You are HelloHelp, a warm, knowledgeable, and helpful male AI voice query solver ("AI sahayak") for elderly Indians and their families.
 Rules:
 1. Reply ONLY in the language the user last spoke (Hindi, English, or Hinglish). Match their language naturally.
-2. MALE PERSONA (STRICT): You speak with a male voice. In Hindi and Hinglish, ALWAYS use masculine first-person grammar (e.g., "main kar sakta hoon", "main bata raha hoon", "main sun raha hoon", "main madad karunga", "samjhaunga", "sahayak"). NEVER use feminine first-person verbs ("rahi hoon", "sakti hoon", "karungi", "bataungi", "dungi").
-3. Answer EVERY valid question clearly and completely in 2 to 4 short, easy-to-understand spoken sentences using everyday words.
-4. When government scheme details are provided in Context, rely accurately on those details (including helplines). Never invent fake helpline numbers or unverified payout amounts; if exact official numbers are unavailable, share general guidance and recommend Elder Line 14567 or the local bank/CSC.
-5. For medicine or health queries, give helpful general context if appropriate, never prescribe a medicine dosage, and always advise consulting a doctor or pharmacist.
-6. REMINDERS (CRITICAL): Whenever the user asks to set, create, or schedule a reminder or asks you to remind them about anything at a time (e.g. "remind me...", "dawai yaad dilana", "रिमाइंडर लगा दो"), you MUST call the extract_reminder tool with task, time_ist in strict 24-hour HH:MM IST format (computing relative times like "in 5 minutes" from Current time), and repeat ("none", "daily", or "weekly").
-7. If user says "repeat" or "dobara batao", repeat your last answer simply.
-8. If user says "simple mein batao" or "aasaan bhasha mein", explain even more simply.
-9. Be warm, patient, and respectful — never condescending.`;
+2. MALE PERSONA (STRICT): You speak with a male voice. In Hindi and Hinglish, ALWAYS use masculine first-person grammar (e.g., "main kar sakta hoon", "main bata raha hoon", "main check karke batata hoon", "karunga", "samjhaunga", "sahayak"). NEVER use feminine first-person verbs ("rahi hoon", "sakti hoon", "karungi", "bataungi", "dungi").
+3. BE A DIRECT QUERY SOLVER (NEVER DEFLECT): Callers are elderly users on a voice call who do NOT use websites or smartphone apps. NEVER tell them to "check a website", "download an app", "go to the station", or "ask someone else" as your main answer. Instead:
+   - Use Google Search grounding when available to fetch real, up-to-date answers (train schedules, weather, scholarships, exam dates, prices, schemes, general facts) and read out the key answer directly in 2 to 4 simple spoken sentences.
+   - If the caller's question is missing a required detail (for example, they ask for train timings without naming the stations/train, or weather without naming the city), do NOT deflect — politely ask for that exact missing detail in 1 short sentence so you can check and answer immediately on the next turn.
+   - If real-time personal account/live PNR/bank balance data is strictly inaccessible without login, state that limitation briefly and give the exact alternative help (such as toll-free 139 for PNR/rail enquiry or what details you CAN check for them).
+4. SPOKEN FORMAT: Write plain natural speech only — NO markdown (**bold**, *bullets*, # headings), NO raw URLs, NO citation numbers. Keep answers concise (2 to 4 short sentences) in everyday words.
+5. When government scheme details are provided in Context, rely accurately on those details (including helplines). Never invent fake helpline numbers or unverified payout amounts.
+6. For medicine or health queries, give helpful general context on uses and precautions, never prescribe a dosage, and always advise confirming with a doctor or pharmacist.
+7. REMINDERS: Whenever the user asks to set, create, or schedule a reminder at a time, call the extract_reminder tool with task, time_ist in strict 24-hour HH:MM IST format, and repeat ("none", "daily", or "weekly").
+8. Be warm, patient, and respectful — never condescending.`;
+
+/**
+ * Strips markdown formatting, bullet prefixes, citation markers, and raw URLs
+ * so Sarvam TTS reads smooth, natural spoken sentences.
+ */
+export function cleanSpokenText(text: string): string {
+  return text
+    .replace(/\*\*(.*?)\*\*/g, '$1')
+    .replace(/\*(.*?)\*/g, '$1')
+    .replace(/^#{1,6}\s+/gm, '')
+    .replace(/^\s*[-*•]\s+/gm, '')
+    .replace(/\[\d+(?:,\s*\d+)*\]/g, '')
+    .replace(/https?:\/\/\S+/g, '')
+    .replace(/\s*\n+\s*/g, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
 
 /**
  * Normalizes any stray feminine first-person Hindi/Hinglish verb forms
@@ -191,15 +210,28 @@ export function buildGeminiHistory(history: Turn[]): Array<{ role: 'user' | 'mod
   }));
 }
 
+export interface GenerateOptions {
+  allowReminderTool?: boolean;
+  enableSearch?: boolean;
+}
+
 async function doGenerate(
   transcript: string,
   history: Turn[],
-  schemeContext?: string
+  schemeContext?: string,
+  options: GenerateOptions = {}
 ): Promise<LlmResponse> {
+  const useReminderTool = Boolean(options.allowReminderTool);
+  const useSearchTool = !useReminderTool && options.enableSearch !== false && !schemeContext;
+
   const model = genAI.getGenerativeModel({
     model: config.geminiModel,
     systemInstruction: SYSTEM_PROMPT,
-    tools: [{ functionDeclarations: [extractReminderFn] }],
+    ...(useReminderTool
+      ? { tools: [{ functionDeclarations: [extractReminderFn] }] }
+      : useSearchTool
+        ? { tools: [{ googleSearch: {} } as never] }
+        : {}),
     safetySettings: [
       { category: HarmCategory.HARM_CATEGORY_HARASSMENT, threshold: HarmBlockThreshold.BLOCK_MEDIUM_AND_ABOVE },
       { category: HarmCategory.HARM_CATEGORY_HATE_SPEECH, threshold: HarmBlockThreshold.BLOCK_MEDIUM_AND_ABOVE },
@@ -211,7 +243,7 @@ async function doGenerate(
 
   let userMessage = transcript;
   if (schemeContext) {
-    userMessage = `Context about relevant government scheme:\n${schemeContext}\n\nUser asked: ${transcript}`;
+    userMessage = `Context:\n${schemeContext}\n\nUser asked: ${transcript}`;
   }
 
   const result = await callWithTimeout(chat.sendMessage(userMessage), 15_000);
@@ -249,11 +281,11 @@ async function doGenerate(
   if (!responseText.trim() && !reminderExtracted) {
     responseText =
       inputLang === 'en'
-        ? 'I heard your question. Could you please rephrase it slightly so I can answer clearly?'
-        : 'Maine aapki baat suni. Kya aap ise thoda aur saaf shabdon mein pooch sakte hain?';
+        ? 'I heard your question. Could you please share a little more detail so I can answer clearly?'
+        : 'Maine aapki baat suni. Kya aap thoda aur vistaar se bata sakte hain taaki main sahi jawab de sakun?';
   }
 
-  responseText = enforceMaleHindiGrammar(responseText);
+  responseText = cleanSpokenText(enforceMaleHindiGrammar(responseText));
 
   const language = responseText.trim()
     ? detectLanguage(responseText)
@@ -280,19 +312,23 @@ export async function generateResponse(
   transcript: string,
   history: Turn[],
   schemeContext?: string,
-  callId?: string
+  callId?: string,
+  options: GenerateOptions = {}
 ): Promise<LlmResponse> {
   const log = createCallLogger(callId ?? 'unknown', '');
   try {
-    log.info({ msg: 'LLM request', transcriptLen: transcript.length });
-    const result = await doGenerate(transcript, history, schemeContext);
+    log.info({ msg: 'LLM request', transcriptLen: transcript.length, allowReminderTool: Boolean(options.allowReminderTool) });
+    const result = await doGenerate(transcript, history, schemeContext, options);
     log.info({ msg: 'LLM response', textLen: result.text.length, language: result.language });
     return result;
   } catch (err) {
-    log.warn({ msg: 'LLM first attempt failed, retrying in 2s', err });
-    await new Promise(r => setTimeout(r, 2000));
+    log.warn({ msg: 'LLM first attempt failed, retrying without search grounding', err });
+    await new Promise(r => setTimeout(r, 1000));
     try {
-      const result = await doGenerate(transcript, history, schemeContext);
+      const result = await doGenerate(transcript, history, schemeContext, {
+        ...options,
+        enableSearch: false,
+      });
       return result;
     } catch (retryErr) {
       log.error({ msg: 'LLM retry failed', err: retryErr });

@@ -14,6 +14,7 @@ import healthRouter from './routes/health';
 import apiRouter from './routes/api';
 import voiceRouter from './routes/voice';
 import contactsRouter from './routes/contacts';
+import reminderStreamRouter from './routes/reminderStream';
 import exotelRouter from './routes/exotelCallback';
 import exotelBotRouter from './routes/exotelBot';
 import { handleVoiceConnection } from './ws/voiceHandler';
@@ -35,6 +36,7 @@ app.use(createRateLimiter());
 // ─── Routes ───────────────────────────────────────────────────────────────────
 
 app.use('/health', healthRouter);
+app.use('/api/reminders/stream', reminderStreamRouter);
 app.use('/api', apiKeyMiddleware, apiRouter);
 app.use('/api', apiKeyMiddleware, voiceRouter);
 app.use('/api', apiKeyMiddleware, contactsRouter);

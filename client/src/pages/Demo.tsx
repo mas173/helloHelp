@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react'
+import React, { useState, useEffect, useRef, useCallback } from 'react'
 import { Link } from 'react-router-dom'
 import { useHelloHelp, type CallPhase } from '../hooks/useHelloHelp'
 import { useWebRTC } from '../hooks/useWebRTC'
@@ -45,8 +45,16 @@ export const Demo: React.FC = () => {
     failCall,
     handleWsMessage,
   } = useHelloHelp()
-  const [demoPhone, setDemoPhone] = useState('+919876543210')
+  const [demoPhone, setDemoPhone] = useState(
+    () => sessionStorage.getItem('hellohelp_demo_phone') || '+919876543210'
+  )
   const [missingProviders, setMissingProviders] = useState<string[]>([])
+  const autoReconnectedRef = useRef(false)
+
+  useEffect(() => {
+    sessionStorage.setItem('hellohelp_demo_phone', demoPhone)
+    window.dispatchEvent(new Event('hellohelp:caller-updated'))
+  }, [demoPhone])
 
   useEffect(() => {
     fetch('/health')
@@ -65,18 +73,73 @@ export const Demo: React.FC = () => {
 
   const { startCall: connectWebRTC, endCall: disconnectWebRTC, analyserRef } = useWebRTC(wsUrl)
 
-  const handleStartCall = async () => {
-    initHelloHelp()
-    try {
-      await connectWebRTC(handleWsMessage, stopHelloHelp)
-    } catch (err) {
-      const message = err instanceof Error ? err.message : 'Failed to start voice call'
-      console.error('Failed to start demo call:', err)
-      failCall(message)
+  const clearDemoSession = useCallback(() => {
+    sessionStorage.removeItem('hellohelp_demo_active')
+    sessionStorage.removeItem('hellohelp_demo_transcript')
+  }, [])
+
+  const onDemoWsMessage = useCallback(
+    (event: MessageEvent) => {
+      try {
+        const parsed = JSON.parse(event.data as string) as { type?: string }
+        if (parsed.type === 'end') {
+          clearDemoSession()
+        }
+      } catch {
+        // ignore non-JSON
+      }
+      handleWsMessage(event)
+    },
+    [clearDemoSession, handleWsMessage]
+  )
+
+  const startDemoCall = useCallback(
+    async (isReconnect = false) => {
+      if (!isReconnect && 'Notification' in window && Notification.permission === 'default') {
+        Notification.requestPermission().catch(() => {})
+      }
+      sessionStorage.setItem('hellohelp_demo_active', 'true')
+      initHelloHelp(isReconnect)
+      try {
+        await connectWebRTC(
+          onDemoWsMessage,
+          (info) => {
+            if (info?.serverRestarted) {
+              clearDemoSession()
+            }
+            stopHelloHelp()
+          },
+          { reconnect: isReconnect }
+        )
+      } catch (err) {
+        clearDemoSession()
+        const message = err instanceof Error ? err.message : 'Failed to start voice call'
+        console.error('Failed to start demo call:', err)
+        failCall(message)
+      }
+    },
+    [
+      clearDemoSession,
+      connectWebRTC,
+      failCall,
+      initHelloHelp,
+      onDemoWsMessage,
+      stopHelloHelp,
+    ]
+  )
+
+  useEffect(() => {
+    if (autoReconnectedRef.current) return
+    if (sessionStorage.getItem('hellohelp_demo_active') === 'true') {
+      autoReconnectedRef.current = true
+      startDemoCall(true)
     }
-  }
+  }, [startDemoCall])
+
+  const handleStartCall = () => startDemoCall(false)
 
   const handleEndCall = () => {
+    clearDemoSession()
     disconnectWebRTC()
     stopHelloHelp()
   }
@@ -173,9 +236,9 @@ export const Demo: React.FC = () => {
           {/* Waveform */}
           <div style={{ display: 'flex', justifyContent: 'center', marginBottom: 'var(--space-4)' }}>
             <WaveAnimation
-              isActive={phase === 'listening' || phase === 'speaking'}
+              isActive={phase === 'listening' || phase === 'speaking' || phase === 'greeting'}
               color={phase === 'speaking' ? '#ea580c' : '#0284c7'}
-              analyserNode={analyserRef.current || undefined}
+              analyserNode={phase === 'listening' ? analyserRef.current || undefined : undefined}
             />
           </div>
 

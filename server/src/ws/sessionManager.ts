@@ -57,6 +57,20 @@ export interface SessionState {
 
 // ─── SessionManager ───────────────────────────────────────────────────────────
 
+/**
+ * Normalizes a caller identifier for matching across Demo (+91...), WebRTC (10-digit or peerId),
+ * and stored reminders. For 10+ digit phone numbers, returns the last 10 digits.
+ */
+export function normalizeCallerKey(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === 'unknown') return '';
+  const digits = trimmed.replace(/\D/g, '');
+  if (digits.length >= 10 && /^[\d+\s()-]+$/.test(trimmed)) {
+    return digits.slice(-10);
+  }
+  return trimmed.toLowerCase();
+}
+
 function formatCallerIdentifier(phoneRaw: string): string {
   const trimmed = phoneRaw.trim();
   if (!trimmed || trimmed === 'unknown') return 'Unknown';
@@ -118,11 +132,13 @@ class SessionManager {
   }
 
   findActiveByCaller(phoneMasked: string, phoneRaw: string): SessionState | undefined {
+    const targetKey = normalizeCallerKey(phoneRaw);
     for (const session of this.sessions.values()) {
       if (session.state === 'ended') continue;
       if (
         (phoneRaw && session.phoneRaw === phoneRaw) ||
-        (phoneMasked && session.phoneMasked === phoneMasked)
+        (phoneMasked && session.phoneMasked === phoneMasked) ||
+        (targetKey && normalizeCallerKey(session.phoneRaw) === targetKey)
       ) {
         return session;
       }

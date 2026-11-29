@@ -1,12 +1,40 @@
+import { useEffect, useState } from 'react'
 import { Routes, Route, Navigate } from 'react-router-dom'
 import Navbar from './components/Navbar'
 import Demo from './pages/Demo'
 import Admin from './pages/Admin'
 import WebRtcCall from './pages/WebRtcCall'
+import { ReminderAlarm } from './components/ReminderAlarm'
+import { useReminderNotifications } from './hooks/useReminderNotifications'
+
+function getSubscribedPhones(): string {
+  const demoPhone = sessionStorage.getItem('hellohelp_demo_phone')?.trim() || '+919876543210'
+  const rtcId = sessionStorage.getItem('hellohelp_rtc_id')?.trim() || ''
+  const unique = Array.from(new Set([demoPhone, rtcId].filter(Boolean)))
+  return unique.join(',')
+}
 
 export default function App() {
+  const [phones, setPhones] = useState(getSubscribedPhones)
+  const { alarms, dismissAlarm, dismissAllAlarms } = useReminderNotifications(phones, false)
+
+  useEffect(() => {
+    const syncPhones = () => setPhones(getSubscribedPhones())
+    window.addEventListener('hellohelp:caller-updated', syncPhones)
+    window.addEventListener('storage', syncPhones)
+    return () => {
+      window.removeEventListener('hellohelp:caller-updated', syncPhones)
+      window.removeEventListener('storage', syncPhones)
+    }
+  }, [])
+
   return (
     <div className="hh-app">
+      <ReminderAlarm
+        alarms={alarms}
+        onDismiss={dismissAlarm}
+        onDismissAll={dismissAllAlarms}
+      />
       <Navbar />
       <Routes>
         <Route path="/demo" element={<Demo />} />

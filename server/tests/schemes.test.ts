@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest'
 import {
   buildGeminiHistory,
+  cleanSpokenText,
   dontKnowMessage,
   enforceMaleHindiGrammar,
   formatSchemeAnswer,
@@ -137,5 +138,12 @@ describe('enforceMaleHindiGrammar', () => {
 
   it('preserves second-person feminine forms when addressing a female caller', () => {
     expect(enforceMaleHindiGrammar('Aap bank ja sakti hain.')).toBe('Aap bank ja sakti hain.')
+  })
+})
+
+describe('cleanSpokenText', () => {
+  it('removes markdown, citations, bullets, and URLs for clean TTS speech', () => {
+    const raw = '**Shramjeevi Exp** [1, 2]\n- Departs 10:30 AM from Patna\nSee https://indianrail.gov.in';
+    expect(cleanSpokenText(raw)).toBe('Shramjeevi Exp Departs 10:30 AM from Patna See');
   })
 })
