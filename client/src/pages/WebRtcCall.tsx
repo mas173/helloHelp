@@ -157,6 +157,11 @@ export const WebRtcCall: React.FC = () => {
                 {incomingCall.callerName || incomingCall.from}
               </div>
               <div className="hh-muted">Peer ID: <span className="hh-mono">{incomingCall.from}</span></div>
+              {incomingCall.reminderTask && (
+                <div style={{ marginTop: 6, fontWeight: 600, color: 'var(--color-text)' }}>
+                  ⏰ Reminder: {incomingCall.reminderTask}
+                </div>
+              )}
             </div>
             <div style={{ display: 'flex', gap: 'var(--space-3)' }}>
               <button type="button" className="hh-btn hh-btn-primary" style={{ background: 'var(--color-success)' }} onClick={acceptCall}>

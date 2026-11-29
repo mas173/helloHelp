@@ -42,6 +42,18 @@ router.get('/reminders', async (req: Request, res: Response) => {
   res.json({ data, count: data?.length ?? 0 });
 });
 
+// DELETE /api/reminders/:id — remove a reminder
+router.delete('/reminders/:id', async (req: Request, res: Response) => {
+  const { id } = req.params;
+  const { error } = await supabase.from('reminders').delete().eq('id', id);
+  if (error) {
+    logger.error({ err: error, reminderId: id }, 'Failed to delete reminder');
+    res.status(500).json({ error: 'Database error', message: error.message });
+    return;
+  }
+  res.json({ deleted: true, id });
+});
+
 // GET /api/calls?limit=50&safety_flag=emergency
 router.get('/calls', async (req: Request, res: Response) => {
   const safetyFlag = req.query['safety_flag'] as string | undefined;
@@ -66,6 +78,18 @@ router.get('/calls', async (req: Request, res: Response) => {
   }
 
   res.json({ data, count: data?.length ?? 0 });
+});
+
+// DELETE /api/calls/:id — remove a call & its chat transcript
+router.delete('/calls/:id', async (req: Request, res: Response) => {
+  const { id } = req.params;
+  const { error } = await supabase.from('calls').delete().eq('id', id);
+  if (error) {
+    logger.error({ err: error, callId: id }, 'Failed to delete call');
+    res.status(500).json({ error: 'Database error', message: error.message });
+    return;
+  }
+  res.json({ deleted: true, id });
 });
 
 export default router;

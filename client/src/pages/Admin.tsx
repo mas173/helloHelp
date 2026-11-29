@@ -301,6 +301,31 @@ export const Admin: React.FC = () => {
     await fetchTab(apiKey, 'contacts', safetyFilter)
   }
 
+  const deleteCall = async (id: string) => {
+    if (!window.confirm('Delete this call and its chat history?')) return
+    setError(null)
+    const res = await fetch(`/api/calls/${id}`, { method: 'DELETE', headers: headers(apiKey) })
+    if (!res.ok) {
+      setError(`Failed to delete call (HTTP ${res.status})`)
+      return
+    }
+    if (selectedCall?.id === id) setSelectedCall(null)
+    setCalls((prev) => prev.filter((c) => c.id !== id))
+    setNotice('Call and chat history deleted.')
+  }
+
+  const deleteReminder = async (id: string, task: string) => {
+    if (!window.confirm(`Delete reminder "${task}"?`)) return
+    setError(null)
+    const res = await fetch(`/api/reminders/${id}`, { method: 'DELETE', headers: headers(apiKey) })
+    if (!res.ok) {
+      setError(`Failed to delete reminder (HTTP ${res.status})`)
+      return
+    }
+    setReminders((prev) => prev.filter((r) => r.id !== id))
+    setNotice(`Reminder "${task}" deleted.`)
+  }
+
   const toggleConsent = async (c: ContactLog) => {
     setError(null)
     const res = await fetch(`/api/contacts/${c.id}`, {
@@ -621,15 +646,25 @@ export const Admin: React.FC = () => {
                         <td style={{ maxWidth: 320, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                           {c.summary || <span className="hh-muted">No summary</span>}
                         </td>
-                        <td style={{ textAlign: 'right' }}>
-                          <button
-                            type="button"
-                            className="hh-btn hh-btn-secondary"
-                            style={{ minHeight: 32, padding: '4px 10px' }}
-                            onClick={() => setSelectedCall(c)}
-                          >
-                            Chat &amp; Details
-                          </button>
+                        <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
+                          <div style={{ display: 'inline-flex', gap: 'var(--space-2)' }}>
+                            <button
+                              type="button"
+                              className="hh-btn hh-btn-secondary"
+                              style={{ minHeight: 32, padding: '4px 10px' }}
+                              onClick={() => setSelectedCall(c)}
+                            >
+                              Chat &amp; Details
+                            </button>
+                            <button
+                              type="button"
+                              className="hh-btn hh-btn-danger"
+                              style={{ minHeight: 32, padding: '4px 10px' }}
+                              onClick={() => deleteCall(c.id)}
+                            >
+                              Delete
+                            </button>
+                          </div>
                         </td>
                       </tr>
                     ))
@@ -648,12 +683,13 @@ export const Admin: React.FC = () => {
                     <th>Repeat</th>
                     <th>Status</th>
                     <th>Created (IST)</th>
+                    <th aria-label="Actions"></th>
                   </tr>
                 </thead>
                 <tbody>
                   {filteredReminders.length === 0 ? (
                     <tr>
-                      <td colSpan={6} className="hh-empty">
+                      <td colSpan={7} className="hh-empty">
                         No reminders match the current filter.
                       </td>
                     </tr>
@@ -667,6 +703,16 @@ export const Admin: React.FC = () => {
                         <td>{getStatusBadge(r.status)}</td>
                         <td style={{ whiteSpace: 'nowrap', color: 'var(--color-text-muted)' }}>
                           {formatIST(r.created_at)}
+                        </td>
+                        <td style={{ textAlign: 'right' }}>
+                          <button
+                            type="button"
+                            className="hh-btn hh-btn-danger"
+                            style={{ minHeight: 32, padding: '4px 10px' }}
+                            onClick={() => deleteReminder(r.id, r.task)}
+                          >
+                            Delete
+                          </button>
                         </td>
                       </tr>
                     ))

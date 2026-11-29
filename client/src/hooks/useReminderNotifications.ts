@@ -125,6 +125,19 @@ export function useReminderNotifications(phone: string | null | undefined, isOnV
           return [...prev, data]
         })
 
+        window.dispatchEvent(
+          new CustomEvent('hellohelp:notification', {
+            detail: {
+              id: `alarm-${data.id}-${data.triggeredAt}`,
+              title: 'Reminder Alarm',
+              task: data.task,
+              message: data.message || `${data.task} (${data.timeIst})`,
+              type: 'alarm',
+              receivedAt: data.triggeredAt || new Date().toISOString(),
+            },
+          })
+        )
+
         if (!stopToneRef.current) {
           stopToneRef.current = startAlarmTone()
         }

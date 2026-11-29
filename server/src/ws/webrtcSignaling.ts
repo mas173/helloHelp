@@ -22,7 +22,103 @@ interface PeerEntry {
   connectedAt: string;
 }
 
+const AI_RING_TIMEOUT_MS = 35_000;
+
+interface PendingAiRing {
+  reminderId: string;
+  reminderTask: string;
+  peerId: string;
+  timer: NodeJS.Timeout;
+  onAccepted: () => Promise<void> | void;
+  onMissed: () => Promise<void> | void;
+}
+
 const peers = new Map<string, PeerEntry>();
+const pendingAiRings = new Map<string, PendingAiRing>();
+
+function resolvePendingAiRing(
+  peerId: string,
+  reminderId?: string
+): PendingAiRing | undefined {
+  if (reminderId && pendingAiRings.has(reminderId)) {
+    const entry = pendingAiRings.get(reminderId);
+    if (entry && entry.peerId === peerId) {
+      return entry;
+    }
+  }
+  for (const entry of pendingAiRings.values()) {
+    if (entry.peerId === peerId) {
+      return entry;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Rings an online WebRTC browser peer from the permanent AI Calling Agent
+ * (`hellohelp-ai`) to deliver a scheduled reminder. Returns true if the peer
+ * is online and the incoming call ring was dispatched.
+ */
+export function sendAiReminderCallOffer(
+  phoneRaw: string,
+  reminder: { id: string; task: string },
+  callbacks: {
+    onAccepted: () => Promise<void> | void;
+    onMissed: () => Promise<void> | void;
+  }
+): boolean {
+  const peerId = normalizePeerId(phoneRaw);
+  if (!peerId) return false;
+  const peer = peers.get(peerId);
+  if (!peer || peer.ws.readyState !== WebSocket.OPEN) {
+    return false;
+  }
+
+  // Clear any stale ring for the same reminderId
+  const existing = pendingAiRings.get(reminder.id);
+  if (existing) {
+    clearTimeout(existing.timer);
+    pendingAiRings.delete(reminder.id);
+  }
+
+  const timer = setTimeout(() => {
+    const current = pendingAiRings.get(reminder.id);
+    if (!current) return;
+    pendingAiRings.delete(reminder.id);
+    const targetPeer = peers.get(current.peerId);
+    if (targetPeer && targetPeer.ws.readyState === WebSocket.OPEN) {
+      sendJson(targetPeer.ws, {
+        type: 'call_hangup',
+        from: AI_AGENT_PEER_ID,
+        reminderId: reminder.id,
+        reason: 'missed',
+      });
+    }
+    Promise.resolve(current.onMissed()).catch((err) =>
+      rtcLog.error({ err, reminderId: reminder.id }, 'AI reminder onMissed callback failed')
+    );
+  }, AI_RING_TIMEOUT_MS);
+  timer.unref();
+
+  pendingAiRings.set(reminder.id, {
+    reminderId: reminder.id,
+    reminderTask: reminder.task,
+    peerId,
+    timer,
+    onAccepted: callbacks.onAccepted,
+    onMissed: callbacks.onMissed,
+  });
+
+  sendJson(peer.ws, {
+    type: 'incoming_call',
+    from: AI_AGENT_PEER_ID,
+    callerName: 'HelloHelp AI Reminder',
+    isAi: true,
+    reminderId: reminder.id,
+    reminderTask: reminder.task,
+  });
+  return true;
+}
 
 /**
  * Normalises a phone number or peer identifier for WebRTC signaling.
@@ -104,6 +200,8 @@ export function routeSignalingMessage(
     'ice_candidate',
     'call_reject',
     'call_hangup',
+    'ai_reminder_accept',
+    'ai_reminder_reject',
   ]);
   if (!allowedTypes.has(type)) {
     return { ok: false, error: `Unsupported signaling type: ${type}` };
@@ -113,6 +211,42 @@ export function routeSignalingMessage(
   // requiring a separate browser tab to be logged in as hellohelp-ai.
   if (toPeerId === AI_AGENT_PEER_ID) {
     const senderWs = lookupPeer(fromPeerId);
+    const reminderId = typeof msg.reminderId === 'string' ? msg.reminderId : undefined;
+
+    if (type === 'ai_reminder_accept') {
+      const pending = resolvePendingAiRing(fromPeerId, reminderId);
+      if (pending) {
+        clearTimeout(pending.timer);
+        pendingAiRings.delete(pending.reminderId);
+        if (senderWs && senderWs.readyState === WebSocket.OPEN) {
+          sendJson(senderWs, {
+            type: 'ai_call_accepted',
+            from: AI_AGENT_PEER_ID,
+            to: fromPeerId,
+            label: AI_AGENT_LABEL,
+            reminderId: pending.reminderId,
+            reminderTask: pending.reminderTask,
+          });
+        }
+        Promise.resolve(pending.onAccepted()).catch((err) =>
+          rtcLog.error({ err, reminderId: pending.reminderId }, 'AI reminder onAccepted callback failed')
+        );
+      }
+      return { ok: true };
+    }
+
+    if (type === 'ai_reminder_reject' || type === 'call_reject') {
+      const pending = resolvePendingAiRing(fromPeerId, reminderId);
+      if (pending) {
+        clearTimeout(pending.timer);
+        pendingAiRings.delete(pending.reminderId);
+        Promise.resolve(pending.onMissed()).catch((err) =>
+          rtcLog.error({ err, reminderId: pending.reminderId }, 'AI reminder onMissed callback failed')
+        );
+      }
+      return { ok: true };
+    }
+
     if (type === 'call_offer' && senderWs && senderWs.readyState === WebSocket.OPEN) {
       sendJson(senderWs, {
         type: 'ai_call_accepted',
@@ -196,6 +330,15 @@ export function handleRtcSignalingConnection(ws: WebSocket, req: IncomingMessage
     const current = peers.get(peerId);
     if (current && current.ws === ws) {
       peers.delete(peerId);
+      for (const [remId, pending] of pendingAiRings.entries()) {
+        if (pending.peerId === peerId) {
+          clearTimeout(pending.timer);
+          pendingAiRings.delete(remId);
+          Promise.resolve(pending.onMissed()).catch((err) =>
+            rtcLog.error({ err, reminderId: remId }, 'AI reminder onMissed on disconnect failed')
+          );
+        }
+      }
       broadcastPeerList();
     }
   };

@@ -1,5 +1,6 @@
 import React from 'react'
 import { NavLink } from 'react-router-dom'
+import { NotificationBell } from './NotificationBell'
 
 export const Navbar: React.FC = () => {
   return (
@@ -51,6 +52,7 @@ export const Navbar: React.FC = () => {
             </svg>
             Caregiver Dashboard
           </NavLink>
+          <NotificationBell />
         </nav>
       </div>
     </header>

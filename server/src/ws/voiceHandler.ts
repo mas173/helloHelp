@@ -173,6 +173,7 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
   let callId = url.searchParams.get('callId') ?? `call_${Date.now()}`;
   let phoneRaw = url.searchParams.get('phone') ?? 'unknown';
   const isReconnect = url.searchParams.get('reconnect') === '1';
+  const reminderTask = url.searchParams.get('reminderTask')?.trim() || '';
   let log = createCallLogger(callId, '***');
 
   // Exotel stream state (null until `start`).
@@ -1229,7 +1230,10 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
     } else {
       (async () => {
         try {
-          await speak(GREETING, 'greeting');
+          const initialSpeech = reminderTask
+            ? `Namaste, aapki ${reminderTask} ka samay ho gaya hai. Kya aapko aur koi madad chahiye?`
+            : GREETING;
+          await speak(initialSpeech, 'greeting');
           setSessionState('listening');
         } catch (err) {
           log.error({ msg: 'Greeting failed', err });

@@ -107,4 +107,20 @@ describe('routeSignalingMessage', () => {
     );
     expect(hangupRes.ok).toBe(true);
   });
+
+  it('accepts ai_reminder_accept and ai_reminder_reject signaling messages', () => {
+    const acceptRes = routeSignalingMessage(
+      '9876543210',
+      JSON.stringify({ type: 'ai_reminder_accept', to: AI_AGENT_PEER_ID, reminderId: 'rem-1' }),
+      () => undefined
+    );
+    expect(acceptRes.ok).toBe(true);
+
+    const rejectRes = routeSignalingMessage(
+      '9876543210',
+      JSON.stringify({ type: 'ai_reminder_reject', to: AI_AGENT_PEER_ID, reminderId: 'rem-1' }),
+      () => undefined
+    );
+    expect(rejectRes.ok).toBe(true);
+  });
 });

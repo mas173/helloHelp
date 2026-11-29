@@ -4,6 +4,7 @@ import { supabase, Reminder } from '../db/client';
 import { makeOutboundCall, normalizeExotelPhone } from './outbound';
 import { sessionManager } from '../ws/sessionManager';
 import { emitReminderAlarm } from '../routes/reminderStream';
+import { sendAiReminderCallOffer } from '../ws/webrtcSignaling';
 import logger from '../logger';
 
 const schedulerLog = logger.child({ component: 'reminder-scheduler' });
@@ -100,7 +101,28 @@ export function startReminderScheduler(): void {
           }
         }
 
-        // 2. User is not connected on a voice call — show pop-up alarm via SSE
+        // 2. User is online on WebRTC (even after ending a previous call) — ring them
+        // from hellohelp-ai. If missed or rejected, snooze for 2 minutes.
+        const rtcRinging = sendAiReminderCallOffer(
+          reminder.phone_raw,
+          { id: reminder.id, task: reminder.task },
+          {
+            onAccepted: async () => {
+              await markReminderDelivered(reminder);
+              schedulerLog.info({ reminderId: reminder.id }, 'WebRTC AI reminder call accepted');
+            },
+            onMissed: async () => {
+              schedulerLog.info({ reminderId: reminder.id }, 'WebRTC AI reminder call missed/rejected — snoozing 2 minutes');
+              await handleReminderRetry(reminder.id);
+            },
+          }
+        );
+        if (rtcRinging) {
+          schedulerLog.info({ reminderId: reminder.id }, 'Ringing online WebRTC peer for reminder');
+          continue;
+        }
+
+        // 3. User is not connected on a voice call or WebRTC — show pop-up alarm via SSE
         // if they have the app open in a browser.
         const alarmSentCount = emitReminderAlarm(reminder);
         const pstnDigits = normalizeExotelPhone(reminder.phone_raw).replace(/\D/g, '');
@@ -152,7 +174,7 @@ export function startReminderScheduler(): void {
 
 /**
  * Handles retry logic for a reminder when a call was not answered or failed to initiate.
- * - If attempts < 3: retries in 5 minutes
+ * - If attempts < 3: snoozes/retries in 2 minutes
  * - If attempts >= 3: marks as 'missed'
  */
 export async function handleReminderRetry(reminderId: string): Promise<void> {
@@ -170,7 +192,7 @@ export async function handleReminderRetry(reminderId: string): Promise<void> {
   const reminder = data as Reminder;
 
   if (reminder.attempts < 3) {
-    const retryAt = new Date(Date.now() + 5 * 60 * 1000).toISOString();
+    const retryAt = new Date(Date.now() + 2 * 60 * 1000).toISOString();
     await supabase
       .from('reminders')
       .update({ status: 'pending', remind_at_utc: retryAt })
@@ -178,7 +200,7 @@ export async function handleReminderRetry(reminderId: string): Promise<void> {
 
     schedulerLog.info(
       { reminderId, attempts: reminder.attempts, retryAt },
-      'Scheduled retry in 5 minutes'
+      'Snoozed missed reminder for 2 minutes'
     );
   } else {
     await supabase

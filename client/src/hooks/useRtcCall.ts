@@ -25,7 +25,10 @@ export interface RtcChatEntry {
 export interface IncomingRtcCall {
   from: string
   callerName?: string
-  sdp: RTCSessionDescriptionInit
+  sdp?: RTCSessionDescriptionInit
+  isAi?: boolean
+  reminderId?: string
+  reminderTask?: string
 }
 
 const AI_AGENT_PEER_ID = 'hellohelp-ai'
@@ -231,7 +234,7 @@ export function useRtcCall() {
     setCallState('idle')
   }, [stopAiVoiceSession, stopTimer])
 
-  const startAiVoiceSession = useCallback(async (callerId: string) => {
+  const startAiVoiceSession = useCallback(async (callerId: string, reminderTask?: string) => {
     const isReconnect = aiReconnectRef.current
     aiReconnectRef.current = false
     setIsAiCall(true)
@@ -253,7 +256,8 @@ export function useRtcCall() {
     aiNextPlayTimeRef.current = 0
 
     const wsProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-    const voiceUrl = `${wsProtocol}//${window.location.host}/ws/voice?phone=${encodeURIComponent(callerId)}&channel=webrtc${isReconnect ? '&reconnect=1' : ''}`
+    const reminderParam = reminderTask ? `&reminderTask=${encodeURIComponent(reminderTask)}` : ''
+    const voiceUrl = `${wsProtocol}//${window.location.host}/ws/voice?phone=${encodeURIComponent(callerId)}&channel=webrtc${isReconnect ? '&reconnect=1' : ''}${reminderParam}`
     const voiceWs = new WebSocket(voiceUrl)
     aiWsRef.current = voiceWs
     voiceWs.binaryType = 'arraybuffer'
@@ -473,18 +477,45 @@ export function useRtcCall() {
             setOnlinePeers((msg.peers as RtcPeerInfo[]) || [])
           } else if (type === 'ai_call_accepted') {
             const callerId = registeredIdRef.current || 'webrtc-caller'
-            await startAiVoiceSession(callerId)
+            const reminderTask = typeof msg.reminderTask === 'string' ? msg.reminderTask : undefined
+            sessionStorage.setItem(RTC_AI_CALL_KEY, 'true')
+            await startAiVoiceSession(callerId, reminderTask)
           } else if (type === 'incoming_call' || type === 'call_offer') {
             const from = msg.from as string
-            const sdp = msg.sdp as RTCSessionDescriptionInit
-            if (pcRef.current) {
-              sendSignal({ type: 'call_reject', to: from, reason: 'Busy on another call' })
+            const sdp = msg.sdp as RTCSessionDescriptionInit | undefined
+            const isAi = Boolean(msg.isAi) || from === AI_AGENT_PEER_ID
+            const reminderId = typeof msg.reminderId === 'string' ? msg.reminderId : undefined
+            const reminderTask = typeof msg.reminderTask === 'string' ? msg.reminderTask : undefined
+            if (pcRef.current || aiWsRef.current) {
+              sendSignal({
+                type: isAi ? 'ai_reminder_reject' : 'call_reject',
+                to: from,
+                reason: 'Busy on another call',
+                ...(reminderId ? { reminderId } : {}),
+              })
               return
+            }
+            if (isAi) {
+              window.dispatchEvent(
+                new CustomEvent('hellohelp:notification', {
+                  detail: {
+                    id: `call-${reminderId || Date.now()}`,
+                    title: 'AI Reminder Call',
+                    task: reminderTask || 'Reminder Call',
+                    message: 'Incoming WebRTC call from HelloHelp AI Agent',
+                    type: 'call',
+                    receivedAt: new Date().toISOString(),
+                  },
+                })
+              )
             }
             setIncomingCall({
               from,
               callerName: typeof msg.callerName === 'string' ? msg.callerName : undefined,
               sdp,
+              isAi,
+              reminderId,
+              reminderTask,
             })
             setRemotePeer(from)
             setCallState('ringing')
@@ -605,6 +636,22 @@ export function useRtcCall() {
     if (!incomingCall) return
     setError(null)
     try {
+      if (incomingCall.isAi || incomingCall.from === AI_AGENT_PEER_ID) {
+        const stream = await getMicStream()
+        localStreamRef.current = stream
+        remotePeerRef.current = AI_AGENT_PEER_ID
+        setRemotePeer(AI_AGENT_PEER_ID)
+        sendSignal({
+          type: 'ai_reminder_accept',
+          to: AI_AGENT_PEER_ID,
+          ...(incomingCall.reminderId ? { reminderId: incomingCall.reminderId } : {}),
+        })
+        setIncomingCall(null)
+        return
+      }
+      if (!incomingCall.sdp) {
+        throw new Error('Missing WebRTC SDP offer')
+      }
       const pc = await createPeerConnection(incomingCall.from)
       await pc.setRemoteDescription(new RTCSessionDescription(incomingCall.sdp))
       await flushPendingCandidates(pc)
@@ -622,12 +669,20 @@ export function useRtcCall() {
       cleanupPeerConnection()
       setError(err instanceof Error ? err.message : 'Failed to accept WebRTC call')
     }
-  }, [cleanupPeerConnection, createPeerConnection, flushPendingCandidates, incomingCall, sendSignal, startTimer])
+  }, [cleanupPeerConnection, createPeerConnection, flushPendingCandidates, getMicStream, incomingCall, sendSignal, startTimer])
 
   const rejectCall = useCallback(() => {
     if (!incomingCall) return
     try {
-      sendSignal({ type: 'call_reject', to: incomingCall.from, reason: 'Declined' })
+      if (incomingCall.isAi || incomingCall.from === AI_AGENT_PEER_ID) {
+        sendSignal({
+          type: 'ai_reminder_reject',
+          to: AI_AGENT_PEER_ID,
+          ...(incomingCall.reminderId ? { reminderId: incomingCall.reminderId } : {}),
+        })
+      } else {
+        sendSignal({ type: 'call_reject', to: incomingCall.from, reason: 'Declined' })
+      }
     } catch {
       // ignore
     }
