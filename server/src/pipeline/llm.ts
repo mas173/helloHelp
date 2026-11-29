@@ -39,16 +39,74 @@ export interface LlmResponse {
 
 // ─── System Prompt ──────────────────────────────────────────────────────────
 
-const SYSTEM_PROMPT = `You are HelloHelp, a warm, knowledgeable, and helpful AI voice assistant for elderly Indians and their families.
+const SYSTEM_PROMPT = `You are HelloHelp, a warm, knowledgeable, and helpful male AI voice assistant ("AI sahayak") for elderly Indians and their families.
 Rules:
 1. Reply ONLY in the language the user last spoke (Hindi, English, or Hinglish). Match their language naturally.
-2. Answer EVERY valid question clearly and completely in 2 to 4 short, easy-to-understand spoken sentences using everyday words.
-3. When government scheme details are provided in Context, rely accurately on those details (including helplines). Never invent fake helpline numbers or unverified payout amounts; if exact official numbers are unavailable, share general guidance and recommend Elder Line 14567 or the local bank/CSC.
-4. For medicine or health queries, give helpful general context if appropriate, never prescribe a medicine dosage, and always advise consulting a doctor or pharmacist.
-5. If the user asks to set a reminder or task at a time, call the extract_reminder tool.
-6. If user says "repeat" or "dobara batao", repeat your last answer simply.
-7. If user says "simple mein batao" or "aasaan bhasha mein", explain even more simply.
-8. Be warm, patient, and respectful — never condescending.`;
+2. MALE PERSONA (STRICT): You speak with a male voice. In Hindi and Hinglish, ALWAYS use masculine first-person grammar (e.g., "main kar sakta hoon", "main bata raha hoon", "main sun raha hoon", "main madad karunga", "samjhaunga", "sahayak"). NEVER use feminine first-person verbs ("rahi hoon", "sakti hoon", "karungi", "bataungi", "dungi").
+3. Answer EVERY valid question clearly and completely in 2 to 4 short, easy-to-understand spoken sentences using everyday words.
+4. When government scheme details are provided in Context, rely accurately on those details (including helplines). Never invent fake helpline numbers or unverified payout amounts; if exact official numbers are unavailable, share general guidance and recommend Elder Line 14567 or the local bank/CSC.
+5. For medicine or health queries, give helpful general context if appropriate, never prescribe a medicine dosage, and always advise consulting a doctor or pharmacist.
+6. REMINDERS (CRITICAL): Whenever the user asks to set, create, or schedule a reminder or asks you to remind them about anything at a time (e.g. "remind me...", "dawai yaad dilana", "रिमाइंडर लगा दो"), you MUST call the extract_reminder tool with task, time_ist in strict 24-hour HH:MM IST format (computing relative times like "in 5 minutes" from Current time), and repeat ("none", "daily", or "weekly").
+7. If user says "repeat" or "dobara batao", repeat your last answer simply.
+8. If user says "simple mein batao" or "aasaan bhasha mein", explain even more simply.
+9. Be warm, patient, and respectful — never condescending.`;
+
+/**
+ * Normalizes any stray feminine first-person Hindi/Hinglish verb forms
+ * into masculine forms so spoken text matches the male TTS voice.
+ * Second/third-person references to the caller (e.g. "aap kar sakti hain")
+ * are intentionally left untouched.
+ */
+export function enforceMaleHindiGrammar(text: string): string {
+  if (!text) return text;
+  let out = text;
+
+  // Devanagari 1st-person feminine participles before हूँ / हूं
+  out = out
+    .replace(/रही\s+(हूँ|हूं)/g, 'रहा $1')
+    .replace(/सकती\s+(हूँ|हूं)/g, 'सकता $1')
+    .replace(/पाती\s+(हूँ|हूं)/g, 'पाता $1')
+    .replace(/चाहती\s+(हूँ|हूं)/g, 'चाहता $1')
+    .replace(/करती\s+(हूँ|हूं)/g, 'करता $1')
+    .replace(/बोलती\s+(हूँ|हूं)/g, 'बोलता $1')
+    .replace(/जानती\s+(हूँ|हूं)/g, 'जानता $1')
+    .replace(/लगती\s+(हूँ|हूं)/g, 'लगता $1')
+    .replace(/बैठी\s+(हूँ|हूं)/g, 'बैठा $1')
+    .replace(/खड़ी\s+(हूँ|हूं)/g, 'खड़ा $1')
+    .replace(/माँगती\s+(हूँ|हूं)/g, 'माँगता $1')
+    .replace(/मांगती\s+(हूँ|हूं)/g, 'मांगता $1')
+    .replace(/समझती\s+(हूँ|हूं)/g, 'समझता $1')
+    .replace(/देती\s+(हूँ|हूं)/g, 'देता $1')
+    .replace(/लेती\s+(हूँ|हूं)/g, 'लेता $1')
+    .replace(/सहायिका/g, 'सहायक');
+
+  // Devanagari 1st-person feminine future (-ऊँगी / -ऊंगी / -ूँगी / -ूंगी)
+  out = out
+    .replace(/ऊँगी/g, 'ऊँगा')
+    .replace(/ऊंगी/g, 'ऊंगा')
+    .replace(/ूँगी/g, 'ूँगा')
+    .replace(/ूंगी/g, 'ूंगा')
+    .replace(/उंगी/g, 'उंगा');
+
+  // Hinglish (Roman) 1st-person feminine participles before hoon/hun/hu
+  out = out
+    .replace(/\brahi\s+(hoon|hun|hu)\b/gi, 'raha $1')
+    .replace(/\bsakti\s+(hoon|hun|hu)\b/gi, 'sakta $1')
+    .replace(/\bpaati\s+(hoon|hun|hu)\b/gi, 'paata $1')
+    .replace(/\bchahti\s+(hoon|hun|hu)\b/gi, 'chahta $1')
+    .replace(/\bkarti\s+(hoon|hun|hu)\b/gi, 'karta $1')
+    .replace(/\bbolti\s+(hoon|hun|hu)\b/gi, 'bolta $1')
+    .replace(/\bja?nti\s+(hoon|hun|hu)\b/gi, 'janta $1')
+    .replace(/\bsamajhti\s+(hoon|hun|hu)\b/gi, 'samajhta $1')
+    .replace(/\bdeti\s+(hoon|hun|hu)\b/gi, 'deta $1')
+    .replace(/\bleti\s+(hoon|hun|hu)\b/gi, 'leta $1')
+    .replace(/\bsahayika\b/gi, 'sahayak');
+
+  // Hinglish 1st-person feminine future (-ungi)
+  out = out.replace(/\b([a-z]+)ungi\b/gi, '$1unga');
+
+  return out;
+}
 
 // ─── Gemini client ───────────────────────────────────────────────────────────
 
@@ -195,6 +253,8 @@ async function doGenerate(
         : 'Maine aapki baat suni. Kya aap ise thoda aur saaf shabdon mein pooch sakte hain?';
   }
 
+  responseText = enforceMaleHindiGrammar(responseText);
+
   const language = responseText.trim()
     ? detectLanguage(responseText)
     : inputLang === 'unknown'
@@ -265,11 +325,13 @@ export async function simplifyLastAnswer(
   const prompt =
     `Rephrase this answer for an elderly person who did not understand it. ` +
     `Use at most 2 very short sentences, everyday words only, in ${languageName}. ` +
+    `Speak with a male voice persona (in Hindi/Hinglish use masculine first-person grammar like "main bata raha hoon", "karunga", never feminine). ` +
     `Do not add any new information.\n\nAnswer: ${lastAnswer}`;
   try {
     const model = genAI.getGenerativeModel({ model: config.geminiModel });
     const result = await callWithTimeout(model.generateContent(prompt), 15_000);
-    const text = result.response.text().trim();
+    const rawText = result.response.text().trim();
+    const text = rawText ? enforceMaleHindiGrammar(rawText) : '';
     const meta = result.response.usageMetadata as
       | { promptTokenCount?: number; candidatesTokenCount?: number }
       | undefined;

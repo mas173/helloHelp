@@ -25,6 +25,12 @@ export const LIST_REMINDERS_KEYWORDS = [
   'kaunse reminders',
   'reminders hain',
   'yaadein kya hain',
+  'यादें बताओ',
+  'रिमाइंडर बताओ',
+  'मेरे रिमाइंडर',
+  'रिमाइंडर लिस्ट',
+  'कौन से रिमाइंडर',
+  'रिमाइंडर हैं',
 ];
 export const CANCEL_REMINDERS_KEYWORDS = [
   'cancel karo',
@@ -33,6 +39,13 @@ export const CANCEL_REMINDERS_KEYWORDS = [
   'hatao',
   'hatado',
   'hata do',
+  'कैंसल करो',
+  'कैंसल कर दो',
+  'कैंसल',
+  'हटाओ',
+  'हटा दो',
+  'रद्द करो',
+  'रद्द',
 ];
 export const SIMPLIFY_KEYWORDS = [
   'simple mein batao',
@@ -96,7 +109,21 @@ export function isCancelReminderRequest(text: string): boolean {
   const lower = text.toLowerCase();
   const hasCancel = containsAnyWord(text, CANCEL_REMINDERS_KEYWORDS);
   if (!hasCancel) return false;
-  return lower.includes('reminder') || lower.includes('yaad') || /baje|baja|\d/.test(lower);
+  return (
+    lower.includes('reminder') ||
+    lower.includes('yaad') ||
+    lower.includes('रिमाइंडर') ||
+    lower.includes('याद') ||
+    /baje|baja|बजे|\d/.test(lower)
+  );
+}
+
+/**
+ * True when the caller is asking to set or create a reminder.
+ */
+export function isCreateReminderRequest(text: string): boolean {
+  if (isListRemindersRequest(text) || isCancelReminderRequest(text)) return false;
+  return /remind|reminder|yaad\s*dila|रिमाइंडर|याद\s*दिला/i.test(text);
 }
 
 /** The most recent model answer in the call history, if any. */

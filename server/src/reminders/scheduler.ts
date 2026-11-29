@@ -1,6 +1,8 @@
 import cron from 'node-cron';
+import { config } from '../config';
 import { supabase, Reminder } from '../db/client';
-import { makeOutboundCall } from './outbound';
+import { makeOutboundCall, normalizeExotelPhone } from './outbound';
+import { sessionManager } from '../ws/sessionManager';
 import logger from '../logger';
 
 const schedulerLog = logger.child({ component: 'reminder-scheduler' });
@@ -69,6 +71,32 @@ export function startReminderScheduler(): void {
             last_attempted_at: new Date().toISOString(),
           })
           .eq('id', reminder.id);
+
+        // If the caller is currently active on /demo or /webrtc and either Exotel
+        // is not configured or the caller ID is a non-PSTN WebRTC name, deliver live.
+        const activeSession = sessionManager.findActiveByCaller(
+          reminder.phone_masked,
+          reminder.phone_raw
+        );
+        const pstnDigits = normalizeExotelPhone(reminder.phone_raw).replace(/\D/g, '');
+        const canPlaceExotel = config.providers.exotel && pstnDigits.length >= 10;
+
+        if (activeSession?.deliverReminder && !canPlaceExotel) {
+          const delivered = await activeSession.deliverReminder(reminder.task);
+          if (delivered) {
+            const nextTime = advanceReminderTime(reminder.remind_at_utc, reminder.repeat);
+            if (nextTime) {
+              await supabase
+                .from('reminders')
+                .update({ status: 'pending', attempts: 0, remind_at_utc: nextTime })
+                .eq('id', reminder.id);
+            } else {
+              await supabase.from('reminders').update({ status: 'called' }).eq('id', reminder.id);
+            }
+            schedulerLog.info({ reminderId: reminder.id }, 'Reminder delivered live in active browser session');
+            continue;
+          }
+        }
 
         // Trigger outbound call; if initiating the call fails immediately,
         // schedule a retry or mark missed instead of stranding in 'calling'.

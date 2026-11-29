@@ -3,6 +3,9 @@ import {
   isEndRequest,
   isRepeatRequest,
   isSimplifyRequest,
+  isCreateReminderRequest,
+  isListRemindersRequest,
+  isCancelReminderRequest,
   getLastModelAnswer,
 } from '../src/ws/intents'
 
@@ -59,5 +62,19 @@ describe('getLastModelAnswer', () => {
   it('returns null when there is no model turn', () => {
     expect(getLastModelAnswer([])).toBe(null)
     expect(getLastModelAnswer([{ role: 'user' as const, text: 'hello' }])).toBe(null)
+  })
+})
+
+describe('reminder creation, list and cancel intents (Roman & Devanagari)', () => {
+  it('detects reminder creation requests without confusing list/cancel', () => {
+    expect(isCreateReminderRequest('Remind me to take medicine at 8 PM')).toBe(true)
+    expect(isCreateReminderRequest('आज रात 8 बजे दवाई याद दिलाना')).toBe(true)
+    expect(isCreateReminderRequest('mere reminders batao')).toBe(false)
+    expect(isCreateReminderRequest('dawai wala reminder cancel karo')).toBe(false)
+  })
+
+  it('detects Devanagari list and cancel reminder requests', () => {
+    expect(isListRemindersRequest('मेरे रिमाइंडर बताओ')).toBe(true)
+    expect(isCancelReminderRequest('दवाई वाला रिमाइंडर कैंसल करो')).toBe(true)
   })
 })

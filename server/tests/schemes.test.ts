@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest'
 import {
   buildGeminiHistory,
   dontKnowMessage,
+  enforceMaleHindiGrammar,
   formatSchemeAnswer,
   isSchemeQuestion,
   normalizeSchemeKeywords,
@@ -115,5 +116,26 @@ describe('buildCallSummary', () => {
     ])
     expect(summary).toContain('Meri pension kab aayegi?')
     expect(summary).toContain('14567')
+  })
+})
+
+describe('enforceMaleHindiGrammar', () => {
+  it('converts feminine first-person Hindi and Hinglish verbs to masculine forms', () => {
+    expect(enforceMaleHindiGrammar('Main aapki madad kar sakti hoon aur abhi bata rahi hoon.')).toBe(
+      'Main aapki madad kar sakta hoon aur abhi bata raha hoon.'
+    )
+    expect(enforceMaleHindiGrammar('Main abhi reminder set karungi.')).toBe(
+      'Main abhi reminder set karunga.'
+    )
+    expect(enforceMaleHindiGrammar('मैं आपकी मदद कर सकती हूँ और अभी बता रही हूँ।')).toBe(
+      'मैं आपकी मदद कर सकता हूँ और अभी बता रहा हूँ।'
+    )
+    expect(enforceMaleHindiGrammar('मैं अभी समझाऊँगी और करूँगी।')).toBe(
+      'मैं अभी समझाऊँगा और करूँगा।'
+    )
+  })
+
+  it('preserves second-person feminine forms when addressing a female caller', () => {
+    expect(enforceMaleHindiGrammar('Aap bank ja sakti hain.')).toBe('Aap bank ja sakti hain.')
   })
 })

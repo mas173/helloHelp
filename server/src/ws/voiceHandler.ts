@@ -30,7 +30,13 @@ import {
   sendSessionEnd,
   type TransferIntent,
 } from './exotelTransfer';
-import { confirmReminder, formatReminderConfirmation, istToUtc } from '../reminders/parser';
+import {
+  confirmReminder,
+  extractReminder,
+  formatReminderConfirmation,
+  istToUtc,
+  parseReminderFromText,
+} from '../reminders/parser';
 import {
   cancelReminder,
   formatReminderList,
@@ -43,6 +49,7 @@ import { answerInLanguage, findEverydayAnswer } from '../pipeline/everydayInfo';
 import {
   getLastModelAnswer,
   isCancelReminderRequest,
+  isCreateReminderRequest,
   isEndRequest,
   isListRemindersRequest,
   isRepeatRequest,
@@ -91,8 +98,10 @@ const REMINDER_NO_MATCH_HI = 'Aisa koi reminder nahi mila.';
 const REMINDER_NO_MATCH_EN = 'I could not find a reminder like that.';
 const REMINDER_CANCEL_DONE_HI = 'Theek hai, reminder cancel kar diya hai.';
 const REMINDER_CANCEL_DONE_EN = 'Okay, the reminder is cancelled.';
-const REMINDER_WHICH_ONE_HI = 'Kaunsi wali cancel karun? Pehli ya dusri?';
+const REMINDER_WHICH_ONE_HI = 'Kaunsa reminder cancel karun? Pehla ya dusra?';
 const REMINDER_WHICH_ONE_EN = 'Which one should I cancel? The first or the second?';
+const REMINDER_ASK_TIME_HI = 'Kis samay ka reminder set karun? Jaise shaam 6 baje ya 10 minute baad.';
+const REMINDER_ASK_TIME_EN = 'What time should I set the reminder for? For example, 8 PM or in 10 minutes.';
 const GREETING_MARK_NAME = 'greeting-done';
 
 // IST offset
@@ -198,6 +207,19 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
   if (!exotelMode) {
     const session = sessionManager.createSession(callId, phoneRaw);
     log = createCallLogger(callId, session.phoneMasked);
+    session.deliverReminder = async (task: string): Promise<boolean> => {
+      const current = sessionManager.getSession(callId);
+      if (!current || current.state === 'ended' || ws.readyState !== WebSocket.OPEN) {
+        return false;
+      }
+      const msg =
+        current.language === 'en'
+          ? `Hello, this is your reminder for ${task}.`
+          : `Namaste, aapki ${task} ka samay ho gaya hai.`;
+      sendDemoEvent({ type: 'reminder_due', task, message: msg });
+      await speak(msg);
+      return true;
+    };
   }
 
   log.info({ msg: 'Voice WebSocket connected', exotelMode });
@@ -838,6 +860,16 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
             remSession.phoneMasked,
             remSession.phoneRaw
           );
+          if (saved) {
+            sendDemoEvent({
+              type: 'reminder_saved',
+              reminder: {
+                task: pending.task,
+                timeIst: pending.timeIst,
+                repeat: pending.repeat,
+              },
+            });
+          }
           const message = saved
             ? remSession.language === 'en'
               ? REMINDER_SAVED_EN
@@ -845,7 +877,11 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
             : ERROR_MSG;
           const afterSave = sessionManager.getSession(callId)!;
           sessionManager.updateSession(callId, {
-            history: [...afterSave.history, { role: 'model' as const, text: message }].slice(-6),
+            history: [
+              ...afterSave.history,
+              { role: 'user' as const, text: transcript },
+              { role: 'model' as const, text: message },
+            ].slice(-6),
           });
           await speak(message);
           setSessionState('listening');
@@ -858,7 +894,11 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
             remSession.language === 'en' ? REMINDER_CANCELLED_EN : REMINDER_CANCELLED_HI;
           const afterReject = sessionManager.getSession(callId)!;
           sessionManager.updateSession(callId, {
-            history: [...afterReject.history, { role: 'model' as const, text: message }].slice(-6),
+            history: [
+              ...afterReject.history,
+              { role: 'user' as const, text: transcript },
+              { role: 'model' as const, text: message },
+            ].slice(-6),
           });
           await speak(message);
           setSessionState('listening');
@@ -1004,12 +1044,10 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
         schemeContext = '';
       }
 
-      // 10. Build extra context (IST time for reminders)
-      let contextNote: string | undefined = schemeContext || undefined;
-      if (/remind|yaad|time|baj[ae]|kal|aaj/i.test(transcript)) {
-        const timeNote = `Current time: ${getIstTimeString()}`;
-        contextNote = contextNote ? `${timeNote}\n${contextNote}` : timeNote;
-      }
+      // 10. Build extra context (always pass current IST time so relative
+      // reminder times and follow-up turns resolve accurately)
+      const timeNote = `Current time: ${getIstTimeString()}`;
+      const contextNote = schemeContext ? `${timeNote}\n${schemeContext}` : timeNote;
 
       // 11. LLM
       let llmResponse;
@@ -1036,13 +1074,14 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
       // here — it comes from STT on every good turn (step 5b), not
       // from the language of the model's reply.
       const finalSession = sessionManager.getSession(callId)!;
-      const updatedHistory = [
-        ...finalSession.history,
-        { role: 'model' as const, text: llmResponse.text },
-      ];
-      sessionManager.updateSession(callId, {
-        history: updatedHistory.slice(-6),
-      });
+      if (llmResponse.text.trim()) {
+        sessionManager.updateSession(callId, {
+          history: [
+            ...finalSession.history,
+            { role: 'model' as const, text: llmResponse.text },
+          ].slice(-6),
+        });
+      }
 
       // 13. Handle medicine disclaimer — append if needed
       let responseText = llmResponse.text;
@@ -1052,18 +1091,44 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
       }
 
       // 14. Handle reminder extraction — confirm first, save later.
-      // Nothing is written to the database here. The reminder is held
-      // as pending, read back to the caller, and saved only when the
-      // caller says yes on the next turn (step 7b). This is the
-      // confirm-before-action rule: an uncertain extraction must
-      // never create a reminder on its own.
-      if (llmResponse.reminderExtracted) {
-        const { task, timeIst, repeat } = llmResponse.reminderExtracted;
-        log.info({ msg: 'Reminder extracted, awaiting confirmation', task, timeIst, repeat });
+      // If Gemini responded with text only on an explicit reminder request,
+      // fall back to deterministic / secondary extraction so reminders never drop.
+      let extractedReminder: ReminderExtraction | null = llmResponse.reminderExtracted ?? null;
+      if (!extractedReminder && isCreateReminderRequest(transcript)) {
+        extractedReminder =
+          parseReminderFromText(transcript) ??
+          (await extractReminder(`${timeNote}\nUser: ${transcript}`, callId));
+      }
+
+      if (extractedReminder) {
+        const { task, timeIst, repeat } = extractedReminder;
+        let validTime = false;
+        try {
+          if (task && timeIst) {
+            istToUtc(timeIst);
+            validTime = true;
+          }
+        } catch {
+          validTime = false;
+        }
+
         const finalS = sessionManager.getSession(callId)!;
+        if (!validTime) {
+          const askTime =
+            finalS.language === 'en' ? REMINDER_ASK_TIME_EN : REMINDER_ASK_TIME_HI;
+          sessionManager.updateSession(callId, {
+            history: [...finalS.history, { role: 'model' as const, text: askTime }].slice(-6),
+          });
+          await speak(askTime);
+          setSessionState('listening');
+          processingUtterance = false;
+          return;
+        }
+
+        log.info({ msg: 'Reminder extracted, awaiting confirmation', task, timeIst, repeat });
         const confirmation = formatReminderConfirmation(task, timeIst, repeat, finalS.language);
         sessionManager.updateSession(callId, {
-          pendingReminder: llmResponse.reminderExtracted,
+          pendingReminder: extractedReminder,
           history: [...finalS.history, { role: 'model' as const, text: confirmation }].slice(-6),
         });
         await speak(confirmation);

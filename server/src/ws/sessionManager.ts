@@ -51,6 +51,8 @@ export interface SessionState {
   safetyFlag?: string;
   currentTtsPcmChunks: Buffer[];
   isSpeaking: boolean;
+  /** Optional live browser reminder delivery hook for active Demo/WebRTC sessions. */
+  deliverReminder?: (task: string) => Promise<boolean>;
 }
 
 // ─── SessionManager ───────────────────────────────────────────────────────────
@@ -113,6 +115,19 @@ class SessionManager {
 
   getAllActive(): SessionState[] {
     return Array.from(this.sessions.values());
+  }
+
+  findActiveByCaller(phoneMasked: string, phoneRaw: string): SessionState | undefined {
+    for (const session of this.sessions.values()) {
+      if (session.state === 'ended') continue;
+      if (
+        (phoneRaw && session.phoneRaw === phoneRaw) ||
+        (phoneMasked && session.phoneMasked === phoneMasked)
+      ) {
+        return session;
+      }
+    }
+    return undefined;
   }
 }
 
