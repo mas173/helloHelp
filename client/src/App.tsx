@@ -6,6 +6,8 @@ import Admin from './pages/Admin'
 import WebRtcCall from './pages/WebRtcCall'
 import { ReminderAlarm } from './components/ReminderAlarm'
 import { useReminderNotifications } from './hooks/useReminderNotifications'
+import { RtcCallProvider } from './context/RtcCallContext'
+import { GlobalIncomingCallBanner } from './components/GlobalIncomingCallBanner'
 
 function getSubscribedPhones(): string {
   const demoPhone = sessionStorage.getItem('hellohelp_demo_phone')?.trim() || '+919876543210'
@@ -29,20 +31,23 @@ export default function App() {
   }, [])
 
   return (
-    <div className="hh-app">
-      <ReminderAlarm
-        alarms={alarms}
-        onDismiss={dismissAlarm}
-        onDismissAll={dismissAllAlarms}
-      />
-      <Navbar />
-      <Routes>
-        <Route path="/demo" element={<Demo />} />
-        <Route path="/webrtc" element={<WebRtcCall />} />
-        <Route path="/admin" element={<Admin />} />
-        <Route path="/" element={<Navigate to="/demo" replace />} />
-        <Route path="*" element={<Navigate to="/demo" replace />} />
-      </Routes>
-    </div>
+    <RtcCallProvider>
+      <div className="hh-app">
+        <ReminderAlarm
+          alarms={alarms}
+          onDismiss={dismissAlarm}
+          onDismissAll={dismissAllAlarms}
+        />
+        <Navbar />
+        <GlobalIncomingCallBanner />
+        <Routes>
+          <Route path="/demo" element={<Demo />} />
+          <Route path="/webrtc" element={<WebRtcCall />} />
+          <Route path="/admin" element={<Admin />} />
+          <Route path="/" element={<Navigate to="/demo" replace />} />
+          <Route path="*" element={<Navigate to="/demo" replace />} />
+        </Routes>
+      </div>
+    </RtcCallProvider>
   )
 }

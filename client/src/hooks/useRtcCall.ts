@@ -111,6 +111,65 @@ export function useRtcCall() {
     }
   }, [aiTranscript])
 
+  // Play an audible phone ringtone while an incoming call is ringing
+  useEffect(() => {
+    if (callState !== 'ringing' || !incomingCall) return
+
+    let stopped = false
+    let ctx: AudioContext | null = null
+    let intervalId: number | null = null
+
+    const playRingBurst = () => {
+      if (stopped) return
+      try {
+        const AudioCtx =
+          window.AudioContext ||
+          (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext
+        if (!AudioCtx) return
+        if (!ctx) ctx = new AudioCtx()
+        if (ctx.state === 'suspended') {
+          ctx.resume().catch(() => {})
+        }
+
+        const now = ctx.currentTime
+        // Classic two-pulse phone ring (440Hz + 480Hz)
+        ;[0, 0.32].forEach((offset) => {
+          if (!ctx) return
+          const gain = ctx.createGain()
+          gain.gain.setValueAtTime(0.001, now + offset)
+          gain.gain.exponentialRampToValueAtTime(0.16, now + offset + 0.02)
+          gain.gain.setValueAtTime(0.16, now + offset + 0.22)
+          gain.gain.exponentialRampToValueAtTime(0.001, now + offset + 0.26)
+          gain.connect(ctx.destination)
+
+          ;[440, 480].forEach((freq) => {
+            if (!ctx) return
+            const osc = ctx.createOscillator()
+            osc.type = 'sine'
+            osc.frequency.setValueAtTime(freq, now + offset)
+            osc.connect(gain)
+            osc.start(now + offset)
+            osc.stop(now + offset + 0.27)
+          })
+        })
+      } catch {
+        // Ignore autoplay restrictions
+      }
+    }
+
+    playRingBurst()
+    intervalId = window.setInterval(playRingBurst, 2200)
+
+    return () => {
+      stopped = true
+      if (intervalId !== null) window.clearInterval(intervalId)
+      if (ctx) {
+        ctx.close().catch(() => {})
+        ctx = null
+      }
+    }
+  }, [callState, incomingCall])
+
   const stopTimer = useCallback(() => {
     if (timerRef.current !== null) {
       window.clearInterval(timerRef.current)

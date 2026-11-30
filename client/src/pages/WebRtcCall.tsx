@@ -1,6 +1,7 @@
-import React, { useEffect, useRef, useState } from 'react'
+import React, { useEffect, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
-import { useRtcCall, type AiCallPhase } from '../hooks/useRtcCall'
+import { type AiCallPhase } from '../hooks/useRtcCall'
+import { useSharedRtcCall } from '../context/RtcCallContext'
 import { Transcript } from '../components/Transcript'
 import WaveAnimation from '../components/WaveAnimation'
 
@@ -32,7 +33,6 @@ export const WebRtcCall: React.FC = () => {
     onlinePeers,
     callState,
     remotePeer,
-    incomingCall,
     isMuted,
     durationSeconds,
     error,
@@ -45,40 +45,14 @@ export const WebRtcCall: React.FC = () => {
     connect,
     disconnect,
     startCall,
-    acceptCall,
-    rejectCall,
     hangup,
     toggleMute,
-  } = useRtcCall()
-
-  const autoConnectedRef = useRef(false)
-  const autoAiResumedRef = useRef(false)
+  } = useSharedRtcCall()
 
   useEffect(() => {
     const prefill = searchParams.get('to')
     if (prefill) setTargetId(prefill)
   }, [searchParams])
-
-  // Auto-reconnect signaling on page refresh if user was previously online
-  useEffect(() => {
-    if (autoConnectedRef.current) return
-    if (sessionStorage.getItem('hellohelp_rtc_online') === 'true') {
-      const savedId = (sessionStorage.getItem('hellohelp_rtc_id') || myId).trim()
-      if (savedId) {
-        autoConnectedRef.current = true
-        connect(savedId)
-      }
-    }
-  }, [connect, myId])
-
-  // Auto-resume AI call on page refresh if user was in an active AI call
-  useEffect(() => {
-    if (!registeredId || autoAiResumedRef.current) return
-    if (sessionStorage.getItem('hellohelp_rtc_ai_call') === 'true' && callState === 'idle') {
-      autoAiResumedRef.current = true
-      startCall(AI_AGENT_ID, registeredId, true)
-    }
-  }, [callState, registeredId, startCall])
 
   const handleRegister = (e: React.FormEvent) => {
     e.preventDefault()
@@ -134,45 +108,6 @@ export const WebRtcCall: React.FC = () => {
             Dismiss
           </button>
         </div>
-      )}
-
-      {/* Incoming Call Modal/Banner */}
-      {incomingCall && callState === 'ringing' && (
-        <section
-          className="hh-card hh-card-pad"
-          role="alertdialog"
-          aria-label="Incoming WebRTC Call"
-          style={{
-            marginBottom: 'var(--space-5)',
-            border: '2px solid var(--color-primary)',
-            background: 'var(--color-primary-soft)',
-          }}
-        >
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 'var(--space-4)', flexWrap: 'wrap' }}>
-            <div>
-              <div style={{ fontSize: 'var(--text-xs)', fontWeight: 700, textTransform: 'uppercase', color: 'var(--color-primary-text)' }}>
-                Incoming WebRTC Call
-              </div>
-              <div style={{ fontSize: 'var(--text-xl)', fontWeight: 800, color: 'var(--color-text)', marginTop: 2 }}>
-                {incomingCall.callerName || incomingCall.from}
-              </div>
-              <div className="hh-muted">Peer ID: <span className="hh-mono">{incomingCall.from}</span></div>
-              {incomingCall.reminderTask && (
-                <div style={{ marginTop: 6, fontWeight: 600, color: 'var(--color-text)' }}>
-                  ⏰ Reminder: {incomingCall.reminderTask}
-                </div>
-              )}
-            </div>
-            <div style={{ display: 'flex', gap: 'var(--space-3)' }}>
-              <button type="button" className="hh-btn hh-btn-primary" style={{ background: 'var(--color-success)' }} onClick={acceptCall}>
-                Answer Call
-              </button>
-              <button type="button" className="hh-btn hh-btn-danger-ghost" style={{ background: '#fff' }} onClick={rejectCall}>
-                Decline
-              </button>
-            </div>
-          </div>
-        </section>
       )}
 
       <div className="hh-demo-grid">
