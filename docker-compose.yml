@@ -6,8 +6,12 @@ services:
       - "3000:3000"
     environment:
       - NODE_ENV=development
+    # Optional: used when present (e.g. a reviewer's own keys), but
+    # the app must start without it — Compose used to fail here
+    # with "env file not found" when .env did not exist.
     env_file:
-      - .env
+      - path: .env
+        required: false
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://localhost:3000/health"]

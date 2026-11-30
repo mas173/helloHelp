@@ -24,8 +24,10 @@ COPY --from=server-builder /app/server/dist ./dist
 COPY --from=server-builder /app/server/node_modules ./node_modules
 COPY --from=server-builder /app/server/package.json ./
 
-# Copy built client into server's public dir
-COPY --from=client-builder /app/client/dist ./dist/public
+# Copy built client into server's public dir. The client build
+# writes to ../server/dist/public (see client/vite.config.ts),
+# not to client/dist — copying that path failed the build.
+COPY --from=client-builder /app/server/dist/public ./dist/public
 
 USER hellohelp
 EXPOSE 3000

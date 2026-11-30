@@ -1,4 +1,9 @@
 import { useRef, useCallback, useState } from 'react'
+import {
+  createAudioContext,
+  downsampleFloat32ToInt16Pcm,
+  getCleanMicStream,
+} from '../utils/pcmAudio'
 
 export interface WebRTCState {
   isConnected: boolean
@@ -8,7 +13,11 @@ export interface WebRTCState {
 export interface WebRTCControls {
   isConnected: boolean
   isListening: boolean
-  startCall: (onMessage: (event: MessageEvent) => void) => Promise<void>
+  startCall: (
+    onMessage: (event: MessageEvent) => void,
+    onClose?: (info?: { serverRestarted?: boolean }) => void,
+    options?: { reconnect?: boolean }
+  ) => Promise<void>
   endCall: () => void
   audioContextRef: React.MutableRefObject<AudioContext | null>
   analyserRef: React.MutableRefObject<AnalyserNode | null>
@@ -25,15 +34,62 @@ export function useWebRTC(wsUrl: string): WebRTCControls {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const processorRef = useRef<any>(null)
   const sourceRef = useRef<MediaStreamAudioSourceNode | null>(null)
+  const muteGainRef = useRef<GainNode | null>(null)
   const playbackContextRef = useRef<AudioContext | null>(null)
-  const isPlayingRef = useRef(false)
+  const nextPlayTimeRef = useRef<number>(0)
+  const activeSourcesRef = useRef<Set<AudioBufferSourceNode>>(new Set())
+
+  const stopPlayback = useCallback(() => {
+    for (const src of activeSourcesRef.current) {
+      try {
+        src.stop()
+      } catch {
+        // already stopped
+      }
+    }
+    activeSourcesRef.current.clear()
+    nextPlayTimeRef.current = 0
+  }, [])
+
+  const cleanupAudio = useCallback(() => {
+    stopPlayback()
+    if (processorRef.current) {
+      processorRef.current.disconnect()
+      processorRef.current = null
+    }
+    if (muteGainRef.current) {
+      muteGainRef.current.disconnect()
+      muteGainRef.current = null
+    }
+    if (sourceRef.current) {
+      sourceRef.current.disconnect()
+      sourceRef.current = null
+    }
+    if (audioContextRef.current) {
+      audioContextRef.current.close().catch(() => {})
+      audioContextRef.current = null
+    }
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((t) => t.stop())
+      streamRef.current = null
+    }
+    if (playbackContextRef.current) {
+      playbackContextRef.current.close().catch(() => {})
+      playbackContextRef.current = null
+    }
+  }, [stopPlayback])
 
   const playPCMAudio = useCallback((data: ArrayBuffer) => {
     try {
-      const ctx = playbackContextRef.current || new AudioContext({ sampleRate: 8000 })
+      const ctx = playbackContextRef.current || createAudioContext(8000)
       playbackContextRef.current = ctx
+      if (ctx.state === 'suspended') {
+        ctx.resume().catch(() => {})
+      }
 
       const int16 = new Int16Array(data)
+      if (int16.length === 0) return
+
       const float32 = new Float32Array(int16.length)
       for (let i = 0; i < int16.length; i++) {
         float32[i] = int16[i] / 32768.0
@@ -45,129 +101,183 @@ export function useWebRTC(wsUrl: string): WebRTCControls {
       const source = ctx.createBufferSource()
       source.buffer = audioBuffer
       source.connect(ctx.destination)
-      isPlayingRef.current = true
-      source.onended = () => { isPlayingRef.current = false }
-      source.start()
+
+      const startAt = Math.max(ctx.currentTime + 0.02, nextPlayTimeRef.current)
+      nextPlayTimeRef.current = startAt + audioBuffer.duration
+
+      activeSourcesRef.current.add(source)
+      source.onended = () => {
+        activeSourcesRef.current.delete(source)
+      }
+      source.start(startAt)
     } catch (err) {
       console.error('Error playing PCM audio:', err)
     }
   }, [])
 
-  const startCall = useCallback(async (onMessage: (event: MessageEvent) => void) => {
-    // Open WebSocket
-    const ws = new WebSocket(wsUrl)
-    wsRef.current = ws
-    ws.binaryType = 'arraybuffer'
+  const startCall = useCallback(
+    async (
+      onMessage: (event: MessageEvent) => void,
+      onClose?: (info?: { serverRestarted?: boolean }) => void,
+      options?: { reconnect?: boolean }
+    ) => {
+      // Ensure playback AudioContext is created & resumed
+      if (!playbackContextRef.current) {
+        playbackContextRef.current = createAudioContext(8000)
+      }
+      if (playbackContextRef.current.state === 'suspended') {
+        await playbackContextRef.current.resume().catch(() => {})
+      }
+      nextPlayTimeRef.current = 0
 
-    ws.onopen = () => setIsConnected(true)
-    ws.onclose = () => { setIsConnected(false); setIsListening(false) }
-    ws.onerror = (err) => console.error('WebSocket error:', err)
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        throw new Error('Microphone access requires HTTPS or localhost in this browser.')
+      }
 
-    ws.onmessage = (event) => {
-      if (event.data instanceof ArrayBuffer) {
-        // TTS audio from server
-        playPCMAudio(event.data)
-      } else {
-        // JSON control/state messages
+      const targetUrl = options?.reconnect
+        ? `${wsUrl}${wsUrl.includes('?') ? '&' : '?'}reconnect=1`
+        : wsUrl
+      const ws = new WebSocket(targetUrl)
+      wsRef.current = ws
+      ws.binaryType = 'arraybuffer'
+      let startupAborted = false
+
+      ws.onopen = () => setIsConnected(true)
+      ws.onclose = (event) => {
+        setIsConnected(false)
+        setIsListening(false)
+        cleanupAudio()
+        if (wsRef.current === ws) {
+          wsRef.current = null
+        }
+        if (!startupAborted) {
+          onClose?.({ serverRestarted: event.reason === 'Server shutting down' })
+        }
+      }
+      ws.onerror = (err) => console.error('WebSocket error:', err)
+
+      ws.onmessage = (event) => {
+        if (event.data instanceof ArrayBuffer) {
+          playPCMAudio(event.data)
+          return
+        }
+        try {
+          const parsed = JSON.parse(event.data as string) as { type?: string }
+          if (parsed.type === 'barge_in') {
+            stopPlayback()
+          }
+        } catch {
+          // forward raw event below
+        }
         onMessage(event)
       }
-    }
 
-    // Wait for WS to open
-    await new Promise<void>((resolve, reject) => {
-      ws.addEventListener('open', () => resolve(), { once: true })
-      ws.addEventListener('error', () => reject(new Error('WebSocket connection failed')), { once: true })
-    })
+      // Wait for WS to open (with timeout)
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          startupAborted = true
+          ws.close()
+          reject(new Error('Could not connect to voice server (timeout). Make sure the server is running.'))
+        }, 10000)
+        ws.addEventListener(
+          'open',
+          () => {
+            clearTimeout(timer)
+            resolve()
+          },
+          { once: true }
+        )
+        ws.addEventListener(
+          'error',
+          () => {
+            clearTimeout(timer)
+            startupAborted = true
+            reject(new Error('WebSocket connection failed. Ensure the HelloHelp server is running on this host.'))
+          },
+          { once: true }
+        )
+      })
 
-    // Get microphone
-    const stream = await navigator.mediaDevices.getUserMedia({
-      audio: {
-        sampleRate: 16000,
-        channelCount: 1,
-        echoCancellation: true,
-        noiseSuppression: true
+      try {
+        const stream = await getCleanMicStream()
+        streamRef.current = stream
+
+        const audioCtx = createAudioContext(16000)
+        audioContextRef.current = audioCtx
+        if (audioCtx.state === 'suspended') {
+          await audioCtx.resume().catch(() => {})
+        }
+
+        // If the page was refreshed and AudioContext started suspended without a gesture,
+        // resume both contexts on the user's first pointer or key interaction.
+        if (audioCtx.state === 'suspended' || playbackContextRef.current?.state === 'suspended') {
+          const resumeOnGesture = () => {
+            audioContextRef.current?.resume().catch(() => {})
+            playbackContextRef.current?.resume().catch(() => {})
+            window.removeEventListener('pointerdown', resumeOnGesture)
+            window.removeEventListener('keydown', resumeOnGesture)
+          }
+          window.addEventListener('pointerdown', resumeOnGesture, { once: true })
+          window.addEventListener('keydown', resumeOnGesture, { once: true })
+        }
+
+        const analyser = audioCtx.createAnalyser()
+        analyser.fftSize = 256
+        analyserRef.current = analyser
+
+        const source = audioCtx.createMediaStreamSource(stream)
+        sourceRef.current = source
+        source.connect(analyser)
+
+        const bufferSize = 4096
+        // eslint-disable-next-line @typescript-eslint/no-deprecated
+        const processor = audioCtx.createScriptProcessor(bufferSize, 1, 1)
+        processorRef.current = processor
+
+        // Connect through a muted GainNode so onaudioprocess runs without echoing mic to speakers
+        const muteGain = audioCtx.createGain()
+        muteGain.gain.value = 0
+        muteGainRef.current = muteGain
+
+        source.connect(processor)
+        processor.connect(muteGain)
+        muteGain.connect(audioCtx.destination)
+
+        const actualRate = audioCtx.sampleRate || 16000
+
+        processor.onaudioprocess = (e) => {
+          if (ws.readyState !== WebSocket.OPEN) return
+
+          const inputData = e.inputBuffer.getChannelData(0)
+          const int16 = downsampleFloat32ToInt16Pcm(inputData, actualRate, 8000)
+
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(int16.buffer)
+          }
+        }
+
+        setIsListening(true)
+      } catch (err) {
+        startupAborted = true
+        cleanupAudio()
+        if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+          ws.close()
+        }
+        throw err
       }
-    })
-    streamRef.current = stream
-
-    // Create AudioContext at 16kHz
-    const audioCtx = new AudioContext({ sampleRate: 16000 })
-    audioContextRef.current = audioCtx
-
-    // Create analyser for waveform visualization
-    const analyser = audioCtx.createAnalyser()
-    analyser.fftSize = 256
-    analyserRef.current = analyser
-
-    const source = audioCtx.createMediaStreamSource(stream)
-    sourceRef.current = source
-    source.connect(analyser)
-
-    // ScriptProcessorNode to get PCM data
-    const bufferSize = 4096
-    // eslint-disable-next-line @typescript-eslint/no-deprecated
-    const processor = audioCtx.createScriptProcessor(bufferSize, 1, 1)
-    processorRef.current = processor
-
-    source.connect(processor)
-    processor.connect(audioCtx.destination)
-
-    processor.onaudioprocess = (e) => {
-      if (ws.readyState !== WebSocket.OPEN) return
-
-      const inputData = e.inputBuffer.getChannelData(0)
-
-      // Downsample from 16kHz to 8kHz (take every other sample)
-      const downsampled = new Float32Array(Math.floor(inputData.length / 2))
-      for (let i = 0; i < downsampled.length; i++) {
-        downsampled[i] = inputData[i * 2]
-      }
-
-      // Convert Float32 to Int16 PCM
-      const int16 = new Int16Array(downsampled.length)
-      for (let i = 0; i < downsampled.length; i++) {
-        const s = Math.max(-1, Math.min(1, downsampled[i]))
-        int16[i] = s < 0 ? s * 0x8000 : s * 0x7FFF
-      }
-
-      // Send raw PCM as ArrayBuffer
-      if (ws.readyState === WebSocket.OPEN) {
-        ws.send(int16.buffer)
-      }
-    }
-
-    setIsListening(true)
-  }, [wsUrl, playPCMAudio])
+    },
+    [wsUrl, playPCMAudio, stopPlayback, cleanupAudio]
+  )
 
   const endCall = useCallback(() => {
-    // Stop processor
-    if (processorRef.current) {
-      processorRef.current.disconnect()
-      processorRef.current = null
-    }
-    if (sourceRef.current) {
-      sourceRef.current.disconnect()
-      sourceRef.current = null
-    }
-    if (audioContextRef.current) {
-      audioContextRef.current.close()
-      audioContextRef.current = null
-    }
-    if (streamRef.current) {
-      streamRef.current.getTracks().forEach(t => t.stop())
-      streamRef.current = null
-    }
-    if (playbackContextRef.current) {
-      playbackContextRef.current.close()
-      playbackContextRef.current = null
-    }
+    cleanupAudio()
     if (wsRef.current) {
       wsRef.current.close()
       wsRef.current = null
     }
     setIsConnected(false)
     setIsListening(false)
-  }, [])
+  }, [cleanupAudio])
 
   return {
     isConnected,
@@ -175,6 +285,6 @@ export function useWebRTC(wsUrl: string): WebRTCControls {
     startCall,
     endCall,
     audioContextRef,
-    analyserRef
+    analyserRef,
   }
 }

@@ -66,6 +66,19 @@ const MEDICINE_PATTERNS = [
   /tablet\s+leni\s+chahiye/i,
 ];
 
+/**
+ * Whether the call ends after this safety action. Only an
+ * emergency ends the call (after the 112 advice and the human-help
+ * offer, Phase 3). OTP / scam warnings stop that topic — the
+ * warning is spoken and the turn never reaches the LLM, so the
+ * assistant can never ask for or repeat an OTP — but they do not
+ * end the call, because the keyword patterns are broad and a false
+ * positive (e.g. "KYC kya hota hai?") must not hang up on a caller.
+ */
+export function shouldEndCallAfterSafety(action: SafetyAction): boolean {
+  return action === 'emergency';
+}
+
 // ─── Safety check ─────────────────────────────────────────────────────────────
 
 /**
