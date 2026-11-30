@@ -30,6 +30,7 @@ export const EVERYDAY_TOPICS: EverydayTopic[] = [
     keywords: [
       'upi', 'payment', 'pay', 'paise', 'bhejna', 'bhejo', 'transfer',
       'google', 'paytm', 'phonepe', 'bhim', 'qr', 'scan',
+      'यूपीआई', 'पैसे', 'भेजना', 'पेमेंट', 'पेटीएम', 'फोनपे',
     ],
     answerHi:
       'UPI se paise bhejne ke liye apne phone mein UPI app kholiye, paise bhejne wale ka number ya QR scan kijiye, rakam likhiye, aur UPI PIN daliye. Yaad rakhiye: OTP ya UPI PIN kisi ko kabhi mat batayiye, bank kabhi nahi mangta. Agar paise kat gaye par pahunche nahi, to 24 se 48 ghante intezaar kijiye, phir apne bank ko call kijiye.',
@@ -42,6 +43,7 @@ export const EVERYDAY_TOPICS: EverydayTopic[] = [
     keywords: [
       'pension', 'status', 'aayegi', 'aayega', 'aayi',
       'pensioner', 'vridha',
+      'पेंशन', 'स्टेटस', 'वृद्धावस्था', 'वृद्धा', 'बुढ़ापा',
     ],
     answerHi:
       'Pension ki sthiti jaanne ke liye apni bank passbook dekhiye ya bank jaakar poochiye. Aap UMANG app par bhi pension ki jaankari dekh sakte hain. Har saal November mein Jeevan Pramaan (life certificate) dena hota hai, warna pension ruk sakti hai. Madad ke liye Elder Line 14567 par call kijiye.',
@@ -54,6 +56,7 @@ export const EVERYDAY_TOPICS: EverydayTopic[] = [
     keywords: [
       'jeevan', 'pramaan', 'life', 'certificate', 'praman', 'november',
       'jivit',
+      'जीवन', 'प्रमाण', 'जीवित', 'सर्टिफिकेट',
     ],
     answerHi:
       'Jeevan Pramaan ek life certificate hai jo har saal November mein dena hota hai, taaki pension chalti rahe. Aap ise apne bank, post office ya Common Service Centre par de sakte hain, ya face-authentication wale Jeevan Pramaan app se ghar se bhi de sakte hain. Aadhaar card saath le jaaiye.',
@@ -66,6 +69,7 @@ export const EVERYDAY_TOPICS: EverydayTopic[] = [
     keywords: [
       'helpline', 'madad', 'number', 'emergency', 'shikayat', 'complaint',
       'police', 'fraud', 'dhokha',
+      'हेल्पलाइन', 'मदद', 'पुलिस', 'शिकायत', 'नंबर', 'धोखा',
     ],
     answerHi:
       'Zaroori number ye hain: emergency ke liye 112, buzurgon ki madad ke liye Elder Line 14567, muft kanooni madad ke liye 15100, online dhokhadhadi ke liye 1930, aur Ayushman Bharat ke liye 14555. Inme se kisi ek ko call karke bataiye kya madad chahiye.',
@@ -78,6 +82,7 @@ export const EVERYDAY_TOPICS: EverydayTopic[] = [
     keywords: [
       'kho', 'gaya', 'gayab', 'chori', 'lost', 'stolen', 'card', 'block',
       'sim',
+      'खो', 'गया', 'चोरी', 'कार्ड', 'ब्लॉक', 'सिम', 'फोन',
     ],
     answerHi:
       'Phone ya card kho jaaye to pehle apne bank ko turant call karke card block karwaiye. Phir apni telecom company ko call karke SIM block karwaiye. Agar kisi ne paise nikaale hain to 1930 par cyber fraud ki shikayat kijiye aur police ko bhi batayiye.',
@@ -89,6 +94,7 @@ export const EVERYDAY_TOPICS: EverydayTopic[] = [
     id: 'electricity-bill',
     keywords: [
       'bijli', 'bill', 'electricity', 'light', 'meter', 'unit',
+      'बिजली', 'बिल', 'मीटर', 'यूनिट',
     ],
     answerHi:
       'Bijli ka bill aap apne state ke bijli board ke office par, ya paas ke Common Service Centre par bhar sakte hain. Bill par likha consumer number saath le jaaiye. Agar bill bahut zyada aaya hai to bijli board ke office mein shikayat kijiye.',

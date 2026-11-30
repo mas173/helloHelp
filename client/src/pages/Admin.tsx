@@ -1,6 +1,12 @@
 import React, { useState, useEffect, useCallback, useMemo } from 'react'
 import { Link } from 'react-router-dom'
 
+interface ChatTurn {
+  role: 'user' | 'assistant'
+  text: string
+  timestamp?: string
+}
+
 interface CallLog {
   id: string
   phone_masked: string | null
@@ -11,11 +17,7 @@ interface CallLog {
   language: string
   safety_flag: string | null
   turn_count: number
-  stt_seconds: number | null
-  tts_chars: number | null
-  gemini_input_tokens: number | null
-  gemini_output_tokens: number | null
-  cost_inr: number | null
+  transcript_turns?: ChatTurn[]
 }
 
 interface ReminderLog {
@@ -40,16 +42,26 @@ interface ContactLog {
   created_at: string
 }
 
-interface AlertLog {
-  provider: string
-  callId: string
-  message: string
-  at: string
-}
-
-type Tab = 'calls' | 'reminders' | 'contacts' | 'alerts'
+type Tab = 'calls' | 'reminders' | 'contacts'
 
 const STORAGE_KEY = 'hellohelp_api_key'
+const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000
+
+function utcToIstDatetimeLocal(utcIso: string): string {
+  const d = new Date(utcIso)
+  if (Number.isNaN(d.getTime())) return ''
+  const ist = new Date(d.getTime() + IST_OFFSET_MS)
+  return ist.toISOString().slice(0, 16)
+}
+
+function istDatetimeLocalToUtc(istLocal: string): string {
+  const [datePart, timePart] = istLocal.split('T')
+  if (!datePart || !timePart) throw new Error('Invalid date/time')
+  const [y, m, d] = datePart.split('-').map(Number)
+  const [hh, mm] = timePart.split(':').map(Number)
+  const utcMs = Date.UTC(y, m - 1, d, hh, mm) - IST_OFFSET_MS
+  return new Date(utcMs).toISOString()
+}
 
 export const Admin: React.FC = () => {
   const [apiKey, setApiKey] = useState<string>(() => sessionStorage.getItem(STORAGE_KEY) || '')
@@ -60,13 +72,17 @@ export const Admin: React.FC = () => {
   const [calls, setCalls] = useState<CallLog[]>([])
   const [reminders, setReminders] = useState<ReminderLog[]>([])
   const [contacts, setContacts] = useState<ContactLog[]>([])
-  const [alerts, setAlerts] = useState<AlertLog[]>([])
-  const [alertCounts, setAlertCounts] = useState<Record<string, number>>({})
 
   const [safetyFilter, setSafetyFilter] = useState<string>('')
   const [reminderStatusFilter, setReminderStatusFilter] = useState<string>('')
   const [searchQuery, setSearchQuery] = useState<string>('')
   const [selectedCall, setSelectedCall] = useState<CallLog | null>(null)
+  const [editingReminder, setEditingReminder] = useState<{
+    id: string
+    task: string
+    timeLocal: string
+    repeat: string
+  } | null>(null)
 
   const [loading, setLoading] = useState(false)
   const [lastUpdated, setLastUpdated] = useState<Date | null>(null)
@@ -99,17 +115,11 @@ export const Admin: React.FC = () => {
       if (!res.ok) throw new Error(`HTTP ${res.status}: ${res.statusText}`)
       const data = await res.json()
       setReminders(data.data || [])
-    } else if (tab === 'contacts') {
+    } else {
       const res = await fetch('/api/contacts', { headers: headers(key) })
       if (!res.ok) throw new Error(`HTTP ${res.status}: ${res.statusText}`)
       const data = await res.json()
       setContacts(data.data || [])
-    } else {
-      const res = await fetch('/api/alerts', { headers: headers(key) })
-      if (!res.ok) throw new Error(`HTTP ${res.status}: ${res.statusText}`)
-      const data = await res.json()
-      setAlerts(data.data || [])
-      setAlertCounts(data.counts24h || {})
     }
   }, [headers])
 
@@ -122,32 +132,28 @@ export const Admin: React.FC = () => {
         ? `/api/calls?limit=50&safety_flag=${encodeURIComponent(safety)}`
         : '/api/calls?limit=50'
 
-      const [callsRes, remindersRes, contactsRes, alertsRes] = await Promise.all([
+      const [callsRes, remindersRes, contactsRes] = await Promise.all([
         fetch(callsUrl, { headers: headers(key) }),
         fetch('/api/reminders?limit=50', { headers: headers(key) }),
         fetch('/api/contacts', { headers: headers(key) }),
-        fetch('/api/alerts', { headers: headers(key) }),
       ])
 
-      const firstFailed = [callsRes, remindersRes, contactsRes, alertsRes].find((r) => !r.ok)
+      const firstFailed = [callsRes, remindersRes, contactsRes].find((r) => !r.ok)
       if (firstFailed) {
         const body = await firstFailed.json().catch(() => ({})) as { message?: string; error?: string }
         const detail = body.message || body.error || firstFailed.statusText
         throw new Error(`HTTP ${firstFailed.status}: ${detail}`)
       }
 
-      const [callsData, remindersData, contactsData, alertsData] = await Promise.all([
+      const [callsData, remindersData, contactsData] = await Promise.all([
         callsRes.json(),
         remindersRes.json(),
         contactsRes.json(),
-        alertsRes.json(),
       ])
 
       setCalls(callsData.data || [])
       setReminders(remindersData.data || [])
       setContacts(contactsData.data || [])
-      setAlerts(alertsData.data || [])
-      setAlertCounts(alertsData.counts24h || {})
       setLastUpdated(new Date())
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Failed to fetch dashboard data')
@@ -188,8 +194,6 @@ export const Admin: React.FC = () => {
     setCalls([])
     setReminders([])
     setContacts([])
-    setAlerts([])
-    setAlertCounts({})
     setError(null)
     setNotice(null)
     setLastUpdated(null)
@@ -210,9 +214,6 @@ export const Admin: React.FC = () => {
       }) + ' IST'
     )
   }
-
-  const formatCost = (cost: number | null) =>
-    cost === null || cost === undefined ? '-' : `₹${Number(cost).toFixed(2)}`
 
   const filteredCalls = useMemo(() => {
     const q = searchQuery.trim().toLowerCase()
@@ -237,10 +238,6 @@ export const Admin: React.FC = () => {
     })
   }, [reminders, reminderStatusFilter, searchQuery])
 
-  const totalCost = useMemo(
-    () => calls.reduce((sum, c) => sum + (Number(c.cost_inr) || 0), 0),
-    [calls]
-  )
   const safetyFlaggedCount = useMemo(
     () => calls.filter((c) => Boolean(c.safety_flag)).length,
     [calls]
@@ -252,10 +249,6 @@ export const Admin: React.FC = () => {
   const consentingContactsCount = useMemo(
     () => contacts.filter((c) => c.consent).length,
     [contacts]
-  )
-  const totalAlerts24h = useMemo(
-    () => Object.values(alertCounts).reduce((sum, n) => sum + n, 0),
-    [alertCounts]
   )
 
   const downloadBlob = (content: string, filename: string) => {
@@ -272,20 +265,20 @@ export const Admin: React.FC = () => {
 
   const exportCSV = () => {
     if (activeTab === 'calls') {
-      const header = 'ID,Phone,Started At (IST),Duration (s),Language,Safety Flag,Turns,Cost (INR),Summary\n'
+      const header = 'ID,Phone,Started At (IST),Duration (s),Language,Safety Flag,Turns,Summary\n'
       const rows = filteredCalls
         .map(
           (c) =>
-            `"${c.id}","${c.phone_masked || ''}","${formatIST(c.started_at)}","${c.duration_seconds || 0}","${c.language}","${c.safety_flag || 'none'}","${c.turn_count}","${c.cost_inr ?? ''}","${(c.summary || '').replace(/"/g, '""')}"`
+            `"${c.id}","${c.phone_masked || ''}","${formatIST(c.started_at)}","${c.duration_seconds || 0}","${c.language}","${c.safety_flag || 'none'}","${c.turn_count}","${(c.summary || '').replace(/"/g, '""')}"`
         )
         .join('\n')
       downloadBlob(header + rows, 'hellohelp-calls.csv')
     } else if (activeTab === 'reminders') {
-      const header = 'ID,Phone,Task,Scheduled Time (IST),Repeat,Status,Attempts,Created (IST)\n'
+      const header = 'ID,Phone,Task,Scheduled Time (IST),Repeat,Status,Created (IST)\n'
       const rows = filteredReminders
         .map(
           (r) =>
-            `"${r.id}","${r.phone_masked}","${r.task.replace(/"/g, '""')}","${formatIST(r.remind_at_utc)}","${r.repeat}","${r.status}","${r.attempts}","${formatIST(r.created_at)}"`
+            `"${r.id}","${r.phone_masked}","${r.task.replace(/"/g, '""')}","${formatIST(r.remind_at_utc)}","${r.repeat}","${r.status}","${formatIST(r.created_at)}"`
         )
         .join('\n')
       downloadBlob(header + rows, 'hellohelp-reminders.csv')
@@ -329,6 +322,77 @@ export const Admin: React.FC = () => {
     }
     setNotice(`Trusted contact "${name}" deleted.`)
     await fetchTab(apiKey, 'contacts', safetyFilter)
+  }
+
+  const deleteCall = async (id: string) => {
+    if (!window.confirm('Delete this call and its chat history?')) return
+    setError(null)
+    const res = await fetch(`/api/calls/${id}`, { method: 'DELETE', headers: headers(apiKey) })
+    if (!res.ok) {
+      setError(`Failed to delete call (HTTP ${res.status})`)
+      return
+    }
+    if (selectedCall?.id === id) setSelectedCall(null)
+    setCalls((prev) => prev.filter((c) => c.id !== id))
+    setNotice('Call and chat history deleted.')
+  }
+
+  const deleteReminder = async (id: string, task: string) => {
+    if (!window.confirm(`Delete reminder "${task}"?`)) return
+    setError(null)
+    const res = await fetch(`/api/reminders/${id}`, { method: 'DELETE', headers: headers(apiKey) })
+    if (!res.ok) {
+      setError(`Failed to delete reminder (HTTP ${res.status})`)
+      return
+    }
+    setReminders((prev) => prev.filter((r) => r.id !== id))
+    setNotice(`Reminder "${task}" deleted.`)
+  }
+
+  const openEditReminder = (r: ReminderLog) => {
+    setEditingReminder({
+      id: r.id,
+      task: r.task,
+      timeLocal: utcToIstDatetimeLocal(r.remind_at_utc),
+      repeat: r.repeat || 'none',
+    })
+  }
+
+  const saveReminderEdit = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!editingReminder) return
+    const trimmedTask = editingReminder.task.trim()
+    if (!trimmedTask) {
+      setError('Reminder task cannot be empty.')
+      return
+    }
+    let remindAtUtc: string
+    try {
+      remindAtUtc = istDatetimeLocalToUtc(editingReminder.timeLocal)
+    } catch {
+      setError('Please enter a valid scheduled date and time (IST).')
+      return
+    }
+    setError(null)
+    const res = await fetch(`/api/reminders/${editingReminder.id}`, {
+      method: 'PATCH',
+      headers: { ...headers(apiKey), 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        task: trimmedTask,
+        remind_at_utc: remindAtUtc,
+        repeat: editingReminder.repeat,
+      }),
+    })
+    if (!res.ok) {
+      setError(`Failed to update reminder (HTTP ${res.status})`)
+      return
+    }
+    const payload = (await res.json()) as { data?: ReminderLog }
+    if (payload.data) {
+      setReminders((prev) => prev.map((r) => (r.id === editingReminder.id ? payload.data! : r)))
+    }
+    setEditingReminder(null)
+    setNotice(`Reminder "${trimmedTask}" updated.`)
   }
 
   const toggleConsent = async (c: ContactLog) => {
@@ -379,9 +443,9 @@ export const Admin: React.FC = () => {
       {/* Page Header */}
       <div className="hh-admin-header">
         <div>
-          <h1 className="hh-page-title">Caregiver &amp; Operations Dashboard</h1>
+          <h1 className="hh-page-title">Caregiver Dashboard</h1>
           <p className="hh-page-subtitle">
-            Monitor call summaries, AI costs, safety flags, medicine reminders, trusted contacts, and provider health.
+            View call summaries, conversation chats, safety alerts, reminders, and trusted contacts.
           </p>
         </div>
 
@@ -425,7 +489,7 @@ export const Admin: React.FC = () => {
             ● {apiKey ? 'Connected' : 'Not Connected'}
           </span>
           <label htmlFor="admin-api-key" style={{ fontWeight: 600, fontSize: 'var(--text-sm)', color: 'var(--color-text-secondary)' }}>
-            Admin API Key
+            Admin Key
           </label>
         </div>
 
@@ -436,7 +500,7 @@ export const Admin: React.FC = () => {
             className="hh-input hh-mono"
             value={apiKeyInput}
             onChange={(e) => setApiKeyInput(e.target.value)}
-            placeholder="Enter API_KEY from .env"
+            placeholder="Enter caregiver dashboard key"
             autoComplete="off"
           />
           <button
@@ -487,33 +551,20 @@ export const Admin: React.FC = () => {
           <div className="hh-kpi-label">Recent Calls</div>
           <div className="hh-kpi-value">{calls.length}</div>
           <div className="hh-kpi-note">
-            {safetyFlaggedCount > 0 ? `${safetyFlaggedCount} safety-flagged` : 'No safety flags in view'}
+            {safetyFlaggedCount > 0 ? `${safetyFlaggedCount} safety-flagged` : 'No safety flags'}
           </div>
-        </div>
-
-        <div className="hh-kpi-card">
-          <div className="hh-kpi-label">Estimated AI Cost</div>
-          <div className="hh-kpi-value">₹{totalCost.toFixed(2)}</div>
-          <div className="hh-kpi-note">STT + TTS + Gemini (Exotel separate)</div>
         </div>
 
         <div className="hh-kpi-card">
           <div className="hh-kpi-label">Pending Reminders</div>
           <div className="hh-kpi-value">{pendingRemindersCount}</div>
-          <div className="hh-kpi-note">{reminders.length} total scheduled records</div>
+          <div className="hh-kpi-note">{reminders.length} total scheduled</div>
         </div>
 
         <div className="hh-kpi-card">
-          <div className="hh-kpi-label">Trusted Contacts &amp; Alerts</div>
-          <div className="hh-kpi-value">
-            {consentingContactsCount}{' '}
-            <span style={{ fontSize: 'var(--text-sm)', fontWeight: 600, color: 'var(--color-text-muted)' }}>
-              consenting
-            </span>
-          </div>
-          <div className="hh-kpi-note">
-            {totalAlerts24h === 0 ? '0 provider alerts in 24h' : `${totalAlerts24h} provider failures in 24h`}
-          </div>
+          <div className="hh-kpi-label">Trusted Contacts</div>
+          <div className="hh-kpi-value">{consentingContactsCount}</div>
+          <div className="hh-kpi-note">{contacts.length} configured contacts</div>
         </div>
       </section>
 
@@ -521,10 +572,10 @@ export const Admin: React.FC = () => {
       {!apiKey ? (
         <section className="hh-card hh-card-pad" style={{ textAlign: 'center', padding: 'var(--space-8)' }}>
           <h2 className="hh-section-title" style={{ marginBottom: 'var(--space-2)' }}>
-            Enter your Admin API Key to view caregiver records
+            Enter your Admin Key to view caregiver records
           </h2>
           <p className="hh-muted" style={{ maxWidth: 520, margin: '0 auto' }}>
-            All routes under <code>/api/*</code> require your <code>API_KEY</code>. Full transcripts are never stored or displayed here — only masked phone numbers, call summaries, reminders, and trusted contacts.
+            View recent call summaries, conversation chats, reminders, and trusted contacts.
           </p>
         </section>
       ) : (
@@ -547,7 +598,7 @@ export const Admin: React.FC = () => {
               className={`hh-tab${activeTab === 'reminders' ? ' active' : ''}`}
               onClick={() => setActiveTab('reminders')}
             >
-              Outbound Reminders <span className="hh-tab-count">{reminders.length}</span>
+              Reminders <span className="hh-tab-count">{reminders.length}</span>
             </button>
             <button
               type="button"
@@ -557,21 +608,6 @@ export const Admin: React.FC = () => {
               onClick={() => setActiveTab('contacts')}
             >
               Trusted Contacts <span className="hh-tab-count">{contacts.length}</span>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeTab === 'alerts'}
-              className={`hh-tab${activeTab === 'alerts' ? ' active' : ''}`}
-              onClick={() => setActiveTab('alerts')}
-            >
-              Provider Alerts{' '}
-              <span
-                className="hh-tab-count"
-                style={totalAlerts24h > 0 ? { background: 'var(--color-danger-soft)', color: 'var(--color-danger-text)' } : undefined}
-              >
-                {alerts.length}
-              </span>
             </button>
           </div>
 
@@ -585,7 +621,7 @@ export const Admin: React.FC = () => {
                     className="hh-input"
                     value={searchQuery}
                     onChange={(e) => setSearchQuery(e.target.value)}
-                    placeholder={activeTab === 'calls' ? 'Search masked phone, summary, language...' : 'Search masked phone or task...'}
+                    placeholder={activeTab === 'calls' ? 'Search caller, summary, language...' : 'Search caller or task...'}
                     aria-label="Filter records"
                   />
                 </div>
@@ -640,7 +676,7 @@ export const Admin: React.FC = () => {
 
           {/* Content */}
           {loading && calls.length === 0 && reminders.length === 0 && contacts.length === 0 ? (
-            <div className="hh-empty">Loading records from Supabase...</div>
+            <div className="hh-empty">Loading records...</div>
           ) : activeTab === 'calls' ? (
             <div className="hh-table-wrap">
               <table className="hh-table">
@@ -652,7 +688,6 @@ export const Admin: React.FC = () => {
                     <th>Language</th>
                     <th>Safety Flag</th>
                     <th>Turns</th>
-                    <th>AI Cost</th>
                     <th>Summary</th>
                     <th aria-label="Details"></th>
                   </tr>
@@ -660,7 +695,7 @@ export const Admin: React.FC = () => {
                 <tbody>
                   {filteredCalls.length === 0 ? (
                     <tr>
-                      <td colSpan={9} className="hh-empty">
+                      <td colSpan={8} className="hh-empty">
                         No call logs match the current filter.
                       </td>
                     </tr>
@@ -677,24 +712,28 @@ export const Admin: React.FC = () => {
                         </td>
                         <td>{getSafetyBadge(c.safety_flag)}</td>
                         <td>{c.turn_count}</td>
-                        <td
-                          style={{ whiteSpace: 'nowrap', fontWeight: 600 }}
-                          title={`STT ${(c.stt_seconds ?? 0).toFixed(1)}s · TTS ${c.tts_chars ?? 0} chars · Gemini ${(c.gemini_input_tokens ?? 0) + (c.gemini_output_tokens ?? 0)} tokens`}
-                        >
-                          {formatCost(c.cost_inr)}
-                        </td>
-                        <td style={{ maxWidth: 280, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        <td style={{ maxWidth: 320, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                           {c.summary || <span className="hh-muted">No summary</span>}
                         </td>
-                        <td style={{ textAlign: 'right' }}>
-                          <button
-                            type="button"
-                            className="hh-btn hh-btn-secondary"
-                            style={{ minHeight: 32, padding: '4px 10px' }}
-                            onClick={() => setSelectedCall(c)}
-                          >
-                            Details
-                          </button>
+                        <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
+                          <div style={{ display: 'inline-flex', gap: 'var(--space-2)' }}>
+                            <button
+                              type="button"
+                              className="hh-btn hh-btn-secondary"
+                              style={{ minHeight: 32, padding: '4px 10px' }}
+                              onClick={() => setSelectedCall(c)}
+                            >
+                              Chat &amp; Details
+                            </button>
+                            <button
+                              type="button"
+                              className="hh-btn hh-btn-danger"
+                              style={{ minHeight: 32, padding: '4px 10px' }}
+                              onClick={() => deleteCall(c.id)}
+                            >
+                              Delete
+                            </button>
+                          </div>
                         </td>
                       </tr>
                     ))
@@ -707,13 +746,13 @@ export const Admin: React.FC = () => {
               <table className="hh-table">
                 <thead>
                   <tr>
-                    <th>Caller (Masked)</th>
+                    <th>Caller</th>
                     <th>Task</th>
                     <th>Scheduled Time (IST)</th>
                     <th>Repeat</th>
                     <th>Status</th>
-                    <th>Attempts</th>
                     <th>Created (IST)</th>
+                    <th aria-label="Actions"></th>
                   </tr>
                 </thead>
                 <tbody>
@@ -731,9 +770,28 @@ export const Admin: React.FC = () => {
                         <td style={{ whiteSpace: 'nowrap' }}>{formatIST(r.remind_at_utc)}</td>
                         <td style={{ textTransform: 'capitalize' }}>{r.repeat}</td>
                         <td>{getStatusBadge(r.status)}</td>
-                        <td>{r.attempts} / 3</td>
                         <td style={{ whiteSpace: 'nowrap', color: 'var(--color-text-muted)' }}>
                           {formatIST(r.created_at)}
+                        </td>
+                        <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
+                          <div style={{ display: 'inline-flex', gap: 'var(--space-2)' }}>
+                            <button
+                              type="button"
+                              className="hh-btn hh-btn-secondary"
+                              style={{ minHeight: 32, padding: '4px 10px' }}
+                              onClick={() => openEditReminder(r)}
+                            >
+                              Edit
+                            </button>
+                            <button
+                              type="button"
+                              className="hh-btn hh-btn-danger"
+                              style={{ minHeight: 32, padding: '4px 10px' }}
+                              onClick={() => deleteReminder(r.id, r.task)}
+                            >
+                              Delete
+                            </button>
+                          </div>
                         </td>
                       </tr>
                     ))
@@ -741,7 +799,7 @@ export const Admin: React.FC = () => {
                 </tbody>
               </table>
             </div>
-          ) : activeTab === 'contacts' ? (
+          ) : (
             <div style={{ padding: 'var(--space-5)' }}>
               <form className="hh-contact-form" onSubmit={addContact}>
                 <div>
@@ -814,10 +872,6 @@ export const Admin: React.FC = () => {
                 </div>
               </form>
 
-              <p className="hh-muted" style={{ margin: '0 0 var(--space-4) 0' }}>
-                Only consenting contacts are called during escalation (lowest priority number first). Raw phone numbers are never returned by the API.
-              </p>
-
               {contacts.length === 0 ? (
                 <div className="hh-empty">No trusted contacts configured yet.</div>
               ) : (
@@ -868,66 +922,6 @@ export const Admin: React.FC = () => {
                 </div>
               )}
             </div>
-          ) : (
-            <div style={{ padding: 'var(--space-5)' }}>
-              <div
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  gap: 'var(--space-3)',
-                  flexWrap: 'wrap',
-                  marginBottom: 'var(--space-4)',
-                }}
-              >
-                <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-2)', flexWrap: 'wrap' }}>
-                  <span className="hh-muted" style={{ fontWeight: 600 }}>24h Failures:</span>
-                  {Object.keys(alertCounts).length === 0 ? (
-                    <span className="hh-badge hh-badge-success">All providers healthy</span>
-                  ) : (
-                    Object.entries(alertCounts).map(([provider, count]) => (
-                      <span key={provider} className="hh-badge hh-badge-danger">
-                        {provider.toUpperCase()}: {count}
-                      </span>
-                    ))
-                  )}
-                </div>
-                <span style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-muted)' }}>
-                  Stored in memory (ring buffer of 100 events; clears on server restart).
-                </span>
-              </div>
-
-              {alerts.length === 0 ? (
-                <div className="hh-empty">No provider failures recorded.</div>
-              ) : (
-                <div className="hh-table-wrap">
-                  <table className="hh-table">
-                    <thead>
-                      <tr>
-                        <th>When (IST)</th>
-                        <th>Provider</th>
-                        <th>Call ID</th>
-                        <th>Failure Message</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {alerts.map((a, i) => (
-                        <tr key={`${a.at}-${i}`}>
-                          <td style={{ whiteSpace: 'nowrap' }}>{formatIST(a.at)}</td>
-                          <td>
-                            <span className="hh-badge hh-badge-danger" style={{ textTransform: 'uppercase' }}>
-                              {a.provider}
-                            </span>
-                          </td>
-                          <td className="hh-mono">{a.callId}</td>
-                          <td>{a.message}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              )}
-            </div>
           )}
         </section>
       )}
@@ -944,7 +938,7 @@ export const Admin: React.FC = () => {
           <div className="hh-modal" onClick={(e) => e.stopPropagation()}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 'var(--space-3)', marginBottom: 'var(--space-4)' }}>
               <div>
-                <h2 id="call-detail-title" className="hh-section-title">Call Summary &amp; Usage</h2>
+                <h2 id="call-detail-title" className="hh-section-title">Call Summary &amp; Chat</h2>
                 <div className="hh-muted" style={{ marginTop: 2 }}>{formatIST(selectedCall.started_at)}</div>
               </div>
               <button type="button" className="hh-btn hh-btn-secondary" style={{ minHeight: 34, padding: '4px 12px' }} onClick={() => setSelectedCall(null)}>
@@ -952,7 +946,7 @@ export const Admin: React.FC = () => {
               </button>
             </div>
 
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: 'var(--space-3)', marginBottom: 'var(--space-4)' }}>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', gap: 'var(--space-3)', marginBottom: 'var(--space-4)' }}>
               <div style={{ padding: 'var(--space-3)', background: 'var(--color-bg)', borderRadius: 'var(--radius-md)' }}>
                 <div className="hh-kpi-label">Caller</div>
                 <div className="hh-mono" style={{ marginTop: 4, fontWeight: 600 }}>{selectedCall.phone_masked || 'Unknown'}</div>
@@ -969,10 +963,6 @@ export const Admin: React.FC = () => {
                   <span className="hh-badge hh-badge-neutral" style={{ textTransform: 'uppercase' }}>{selectedCall.language}</span>
                   {getSafetyBadge(selectedCall.safety_flag)}
                 </div>
-              </div>
-              <div style={{ padding: 'var(--space-3)', background: 'var(--color-bg)', borderRadius: 'var(--radius-md)' }}>
-                <div className="hh-kpi-label">Estimated AI Cost</div>
-                <div style={{ marginTop: 4, fontWeight: 700, fontSize: 'var(--text-lg)' }}>{formatCost(selectedCall.cost_inr)}</div>
               </div>
             </div>
 
@@ -992,9 +982,121 @@ export const Admin: React.FC = () => {
               </div>
             </div>
 
-            <div style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-muted)', borderTop: '1px solid var(--color-border)', paddingTop: 'var(--space-3)' }}>
-              Usage breakdown: STT {(selectedCall.stt_seconds ?? 0).toFixed(1)}s · TTS {selectedCall.tts_chars ?? 0} chars · Gemini {selectedCall.gemini_input_tokens ?? 0} in / {selectedCall.gemini_output_tokens ?? 0} out tokens.
+            <div>
+              <div className="hh-kpi-label" style={{ marginBottom: 'var(--space-2)' }}>Conversation Chat</div>
+              {selectedCall.transcript_turns && selectedCall.transcript_turns.length > 0 ? (
+                <div
+                  style={{
+                    maxHeight: 280,
+                    overflowY: 'auto',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 'var(--space-2)',
+                    padding: 'var(--space-3)',
+                    background: 'var(--color-bg)',
+                    borderRadius: 'var(--radius-md)',
+                    border: '1px solid var(--color-border)',
+                  }}
+                >
+                  {selectedCall.transcript_turns.map((turn, idx) => (
+                    <div
+                      key={idx}
+                      style={{
+                        alignSelf: turn.role === 'user' ? 'flex-end' : 'flex-start',
+                        maxWidth: '85%',
+                        padding: '8px 12px',
+                        borderRadius: 'var(--radius-md)',
+                        background: turn.role === 'user' ? 'var(--color-primary-soft)' : '#fff',
+                        border: '1px solid var(--color-border)',
+                        fontSize: 'var(--text-sm)',
+                      }}
+                    >
+                      <div style={{ fontSize: 'var(--text-xs)', fontWeight: 700, color: 'var(--color-text-muted)', marginBottom: 2 }}>
+                        {turn.role === 'user' ? 'Caller' : 'HelloHelp AI'}
+                      </div>
+                      <div>{turn.text}</div>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <div className="hh-muted" style={{ fontSize: 'var(--text-sm)' }}>
+                  No chat turns stored for this call.
+                </div>
+              )}
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* Edit Reminder Modal */}
+      {editingReminder && (
+        <div
+          className="hh-modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="edit-reminder-title"
+          onClick={() => setEditingReminder(null)}
+        >
+          <div className="hh-modal" onClick={(e) => e.stopPropagation()} style={{ maxWidth: 460 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 'var(--space-4)' }}>
+              <h2 id="edit-reminder-title" className="hh-section-title">Edit Reminder</h2>
+              <button
+                type="button"
+                className="hh-btn hh-btn-secondary"
+                style={{ minHeight: 34, padding: '4px 12px' }}
+                onClick={() => setEditingReminder(null)}
+              >
+                Close
+              </button>
+            </div>
+            <form onSubmit={saveReminderEdit} style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-4)' }}>
+              <div>
+                <label htmlFor="edit-reminder-task" className="hh-label">Task</label>
+                <input
+                  id="edit-reminder-task"
+                  className="hh-input"
+                  value={editingReminder.task}
+                  onChange={(e) => setEditingReminder({ ...editingReminder, task: e.target.value })}
+                  required
+                />
+              </div>
+              <div>
+                <label htmlFor="edit-reminder-time" className="hh-label">Scheduled Time (IST)</label>
+                <input
+                  id="edit-reminder-time"
+                  type="datetime-local"
+                  className="hh-input hh-mono"
+                  value={editingReminder.timeLocal}
+                  onChange={(e) => setEditingReminder({ ...editingReminder, timeLocal: e.target.value })}
+                  required
+                />
+              </div>
+              <div>
+                <label htmlFor="edit-reminder-repeat" className="hh-label">Repeat</label>
+                <select
+                  id="edit-reminder-repeat"
+                  className="hh-select"
+                  value={editingReminder.repeat}
+                  onChange={(e) => setEditingReminder({ ...editingReminder, repeat: e.target.value })}
+                >
+                  <option value="none">None (One-time)</option>
+                  <option value="daily">Daily</option>
+                  <option value="weekly">Weekly</option>
+                </select>
+              </div>
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 'var(--space-2)' }}>
+                <button
+                  type="button"
+                  className="hh-btn hh-btn-secondary"
+                  onClick={() => setEditingReminder(null)}
+                >
+                  Cancel
+                </button>
+                <button type="submit" className="hh-btn hh-btn-primary">
+                  Save Changes
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}

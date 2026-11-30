@@ -1,4 +1,9 @@
 import { useRef, useCallback, useState } from 'react'
+import {
+  createAudioContext,
+  downsampleFloat32ToInt16Pcm,
+  getCleanMicStream,
+} from '../utils/pcmAudio'
 
 export interface WebRTCState {
   isConnected: boolean
@@ -8,21 +13,14 @@ export interface WebRTCState {
 export interface WebRTCControls {
   isConnected: boolean
   isListening: boolean
-  startCall: (onMessage: (event: MessageEvent) => void, onClose?: () => void) => Promise<void>
+  startCall: (
+    onMessage: (event: MessageEvent) => void,
+    onClose?: (info?: { serverRestarted?: boolean }) => void,
+    options?: { reconnect?: boolean }
+  ) => Promise<void>
   endCall: () => void
   audioContextRef: React.MutableRefObject<AudioContext | null>
   analyserRef: React.MutableRefObject<AnalyserNode | null>
-}
-
-function createAudioContext(preferredRate?: number): AudioContext {
-  if (preferredRate) {
-    try {
-      return new AudioContext({ sampleRate: preferredRate })
-    } catch {
-      // Some audio drivers reject custom rates like 8000 Hz; default context resamples automatically.
-    }
-  }
-  return new AudioContext()
 }
 
 export function useWebRTC(wsUrl: string): WebRTCControls {
@@ -118,8 +116,12 @@ export function useWebRTC(wsUrl: string): WebRTCControls {
   }, [])
 
   const startCall = useCallback(
-    async (onMessage: (event: MessageEvent) => void, onClose?: () => void) => {
-      // Ensure playback AudioContext is created & resumed inside the click gesture
+    async (
+      onMessage: (event: MessageEvent) => void,
+      onClose?: (info?: { serverRestarted?: boolean }) => void,
+      options?: { reconnect?: boolean }
+    ) => {
+      // Ensure playback AudioContext is created & resumed
       if (!playbackContextRef.current) {
         playbackContextRef.current = createAudioContext(8000)
       }
@@ -132,13 +134,16 @@ export function useWebRTC(wsUrl: string): WebRTCControls {
         throw new Error('Microphone access requires HTTPS or localhost in this browser.')
       }
 
-      const ws = new WebSocket(wsUrl)
+      const targetUrl = options?.reconnect
+        ? `${wsUrl}${wsUrl.includes('?') ? '&' : '?'}reconnect=1`
+        : wsUrl
+      const ws = new WebSocket(targetUrl)
       wsRef.current = ws
       ws.binaryType = 'arraybuffer'
       let startupAborted = false
 
       ws.onopen = () => setIsConnected(true)
-      ws.onclose = () => {
+      ws.onclose = (event) => {
         setIsConnected(false)
         setIsListening(false)
         cleanupAudio()
@@ -146,7 +151,7 @@ export function useWebRTC(wsUrl: string): WebRTCControls {
           wsRef.current = null
         }
         if (!startupAborted) {
-          onClose?.()
+          onClose?.({ serverRestarted: event.reason === 'Server shutting down' })
         }
       }
       ws.onerror = (err) => console.error('WebSocket error:', err)
@@ -194,20 +199,26 @@ export function useWebRTC(wsUrl: string): WebRTCControls {
       })
 
       try {
-        const stream = await navigator.mediaDevices.getUserMedia({
-          audio: {
-            sampleRate: 16000,
-            channelCount: 1,
-            echoCancellation: true,
-            noiseSuppression: true,
-          },
-        })
+        const stream = await getCleanMicStream()
         streamRef.current = stream
 
         const audioCtx = createAudioContext(16000)
         audioContextRef.current = audioCtx
         if (audioCtx.state === 'suspended') {
           await audioCtx.resume().catch(() => {})
+        }
+
+        // If the page was refreshed and AudioContext started suspended without a gesture,
+        // resume both contexts on the user's first pointer or key interaction.
+        if (audioCtx.state === 'suspended' || playbackContextRef.current?.state === 'suspended') {
+          const resumeOnGesture = () => {
+            audioContextRef.current?.resume().catch(() => {})
+            playbackContextRef.current?.resume().catch(() => {})
+            window.removeEventListener('pointerdown', resumeOnGesture)
+            window.removeEventListener('keydown', resumeOnGesture)
+          }
+          window.addEventListener('pointerdown', resumeOnGesture, { once: true })
+          window.addEventListener('keydown', resumeOnGesture, { once: true })
         }
 
         const analyser = audioCtx.createAnalyser()
@@ -233,19 +244,12 @@ export function useWebRTC(wsUrl: string): WebRTCControls {
         muteGain.connect(audioCtx.destination)
 
         const actualRate = audioCtx.sampleRate || 16000
-        const ratio = actualRate / 8000
 
         processor.onaudioprocess = (e) => {
           if (ws.readyState !== WebSocket.OPEN) return
 
           const inputData = e.inputBuffer.getChannelData(0)
-          const targetLen = Math.floor(inputData.length / ratio)
-          const int16 = new Int16Array(targetLen)
-          for (let i = 0; i < targetLen; i++) {
-            const sampleIdx = Math.min(inputData.length - 1, Math.floor(i * ratio))
-            const s = Math.max(-1, Math.min(1, inputData[sampleIdx]))
-            int16[i] = s < 0 ? s * 0x8000 : s * 0x7fff
-          }
+          const int16 = downsampleFloat32ToInt16Pcm(inputData, actualRate, 8000)
 
           if (ws.readyState === WebSocket.OPEN) {
             ws.send(int16.buffer)
@@ -258,14 +262,6 @@ export function useWebRTC(wsUrl: string): WebRTCControls {
         cleanupAudio()
         if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
           ws.close()
-        }
-        if (err instanceof DOMException && err.name === 'NotAllowedError') {
-          throw new Error(
-            'Microphone permission denied. Allow microphone access in your browser address bar / site settings and Windows Privacy settings, then try again.'
-          )
-        }
-        if (err instanceof DOMException && err.name === 'NotFoundError') {
-          throw new Error('No microphone found. Please connect or enable a microphone and try again.')
         }
         throw err
       }

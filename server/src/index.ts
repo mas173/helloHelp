@@ -14,9 +14,11 @@ import healthRouter from './routes/health';
 import apiRouter from './routes/api';
 import voiceRouter from './routes/voice';
 import contactsRouter from './routes/contacts';
+import reminderStreamRouter from './routes/reminderStream';
 import exotelRouter from './routes/exotelCallback';
 import exotelBotRouter from './routes/exotelBot';
 import { handleVoiceConnection } from './ws/voiceHandler';
+import { handleRtcSignalingConnection } from './ws/webrtcSignaling';
 import { startReminderScheduler } from './reminders/scheduler';
 import { startRetentionJob } from './observability/retention';
 
@@ -34,6 +36,7 @@ app.use(createRateLimiter());
 // ─── Routes ───────────────────────────────────────────────────────────────────
 
 app.use('/health', healthRouter);
+app.use('/api/reminders/stream', reminderStreamRouter);
 app.use('/api', apiKeyMiddleware, apiRouter);
 app.use('/api', apiKeyMiddleware, voiceRouter);
 app.use('/api', apiKeyMiddleware, contactsRouter);
@@ -87,6 +90,10 @@ const wss = new WebSocketServer({ server });
 
 wss.on('connection', (ws: WebSocket, req: http.IncomingMessage) => {
   const pathname = new URL(req.url ?? '/', `http://${req.headers.host}`).pathname;
+  if (pathname === '/ws/rtc') {
+    handleRtcSignalingConnection(ws, req);
+    return;
+  }
   if (pathname !== '/ws/voice' && !pathname.startsWith('/ws/voice/')) {
     ws.close(1008, 'Unknown WebSocket path');
     return;

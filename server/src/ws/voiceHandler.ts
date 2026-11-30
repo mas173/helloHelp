@@ -1,12 +1,11 @@
 import WebSocket from 'ws';
 import { IncomingMessage } from 'http';
-import { sessionManager, type SessionState, type SessionStatus } from './sessionManager';
+import { sessionManager, type ChatTurn, type SessionState, type SessionStatus } from './sessionManager';
 import { transcribeAudio } from '../pipeline/stt';
-import { synthesize, synthesizeStream } from '../pipeline/tts';
+import { synthesizeStream } from '../pipeline/tts';
 import {
   detectLanguageFromTranscript,
   interpretLanguageAnswer,
-  isLanguageUncertain,
   resolveCallLanguage,
   resolveTtsLanguageCode,
   type DetectedLanguage,
@@ -31,7 +30,13 @@ import {
   sendSessionEnd,
   type TransferIntent,
 } from './exotelTransfer';
-import { confirmReminder, formatReminderConfirmation, istToUtc } from '../reminders/parser';
+import {
+  confirmReminder,
+  extractReminder,
+  formatReminderConfirmation,
+  istToUtc,
+  parseReminderFromText,
+} from '../reminders/parser';
 import {
   cancelReminder,
   formatReminderList,
@@ -39,11 +44,12 @@ import {
   listPendingReminders,
   matchRemindersForCancel,
 } from '../reminders/manage';
-import { generateResponse, searchSchemes, simplifyLastAnswer, dontKnowMessage, isSchemeQuestion, type ReminderExtraction, type TokenUsage } from '../pipeline/llm';
+import { generateResponse, searchSchemes, simplifyLastAnswer, type ReminderExtraction, type TokenUsage } from '../pipeline/llm';
 import { answerInLanguage, findEverydayAnswer } from '../pipeline/everydayInfo';
 import {
   getLastModelAnswer,
   isCancelReminderRequest,
+  isCreateReminderRequest,
   isEndRequest,
   isListRemindersRequest,
   isRepeatRequest,
@@ -72,11 +78,14 @@ import {
 // ─── Constants ────────────────────────────────────────────────────────────────
 
 const SILENCE_THRESHOLD = 300;
-const END_OF_SPEECH_MS = 1500;
-const ABSOLUTE_SILENCE_MS = 8000;
+const BARGE_IN_THRESHOLD = 800;
+const PRE_ROLL_MAX_BYTES = 8000; // 0.5s at 8kHz 16-bit mono
+const END_OF_SPEECH_MS = 1100;
+const ABSOLUTE_SILENCE_MS = 25000;
 
 const GREETING = 'Namaste! Main HelloHelp hoon, ek AI sahayak. Aap kya poochna chahte hain?';
-const SILENCE_PROMPT = 'Kya aap wahan hain? Aap boliye.';
+const SILENCE_PROMPT_HI = 'Kya aap wahan hain? Aap boliye.';
+const SILENCE_PROMPT_EN = 'Are you still there? Please go ahead.';
 const GOODBYE = 'Dhanyavaad, apna khayal rakhiye.';
 const ERROR_MSG = 'Maaf kijiye, abhi dikkat hai. Thodi der baad call kijiye.';
 const LANGUAGE_ASK_PROMPT = 'Aap Hindi mein baat karna pasand karenge ya English mein?';
@@ -90,8 +99,10 @@ const REMINDER_NO_MATCH_HI = 'Aisa koi reminder nahi mila.';
 const REMINDER_NO_MATCH_EN = 'I could not find a reminder like that.';
 const REMINDER_CANCEL_DONE_HI = 'Theek hai, reminder cancel kar diya hai.';
 const REMINDER_CANCEL_DONE_EN = 'Okay, the reminder is cancelled.';
-const REMINDER_WHICH_ONE_HI = 'Kaunsi wali cancel karun? Pehli ya dusri?';
+const REMINDER_WHICH_ONE_HI = 'Kaunsa reminder cancel karun? Pehla ya dusra?';
 const REMINDER_WHICH_ONE_EN = 'Which one should I cancel? The first or the second?';
+const REMINDER_ASK_TIME_HI = 'Kis samay ka reminder set karun? Jaise shaam 6 baje ya 10 minute baad.';
+const REMINDER_ASK_TIME_EN = 'What time should I set the reminder for? For example, 8 PM or in 10 minutes.';
 const GREETING_MARK_NAME = 'greeting-done';
 
 // IST offset
@@ -117,6 +128,28 @@ function splitIntoSentences(text: string): string[] {
   return text.split(/(?<=[।.!?])\s+/).filter(s => s.trim().length > 0);
 }
 
+/**
+ * Builds a concise caregiver summary from the full conversation log.
+ */
+export function buildCallSummary(chatLog: ChatTurn[]): string {
+  const userTurns = chatLog.filter((t) => t.role === 'user').map((t) => t.text.trim()).filter(Boolean);
+  const assistantTurns = chatLog.filter((t) => t.role === 'assistant').map((t) => t.text.trim()).filter(Boolean);
+
+  if (userTurns.length === 0) {
+    return (assistantTurns[assistantTurns.length - 1] ?? '').substring(0, 200);
+  }
+
+  const firstQuery = userTurns[0];
+  const lastQuery = userTurns[userTurns.length - 1];
+  const topicText =
+    userTurns.length === 1
+      ? firstQuery
+      : `${firstQuery} ... ${lastQuery} (${userTurns.length} queries)`;
+  const lastReply = assistantTurns[assistantTurns.length - 1] ?? '';
+  const combined = lastReply ? `Asked: ${topicText} | Reply: ${lastReply}` : `Asked: ${topicText}`;
+  return combined.length > 280 ? `${combined.slice(0, 277)}...` : combined;
+}
+
 // ─── Main handler ─────────────────────────────────────────────────────────────
 
 export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void {
@@ -139,6 +172,8 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
   // session and no greeting — the greeting starts on `start`.
   let callId = url.searchParams.get('callId') ?? `call_${Date.now()}`;
   let phoneRaw = url.searchParams.get('phone') ?? 'unknown';
+  const isReconnect = url.searchParams.get('reconnect') === '1';
+  const reminderTask = url.searchParams.get('reminderTask')?.trim() || '';
   let log = createCallLogger(callId, '***');
 
   // Exotel stream state (null until `start`).
@@ -175,6 +210,19 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
   if (!exotelMode) {
     const session = sessionManager.createSession(callId, phoneRaw);
     log = createCallLogger(callId, session.phoneMasked);
+    session.deliverReminder = async (task: string): Promise<boolean> => {
+      const current = sessionManager.getSession(callId);
+      if (!current || current.state === 'ended' || ws.readyState !== WebSocket.OPEN) {
+        return false;
+      }
+      const msg =
+        current.language === 'en'
+          ? `Hello, this is your reminder for ${task}.`
+          : `Namaste, aapki ${task} ka samay ho gaya hai.`;
+      sendDemoEvent({ type: 'reminder_due', task, message: msg });
+      await speak(msg);
+      return true;
+    };
   }
 
   log.info({ msg: 'Voice WebSocket connected', exotelMode });
@@ -185,19 +233,54 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
   let hasSpeech = false;
   let endOfSpeechTimer: NodeJS.Timeout | null = null;
   let absoluteSilenceTimer: NodeJS.Timeout | null = null;
+  let playbackStateTimer: NodeJS.Timeout | null = null;
   let bargeIn = false;
   let processingUtterance = false;
+  let queuedUtterance: Buffer | null = null;
+  let playbackEndsAt = 0;
+  let callSaved = false;
 
   // ── Helpers ──
+
+  function recordChatTurn(role: 'user' | 'assistant', text: string): void {
+    const trimmed = text.trim();
+    if (!trimmed) return;
+    const s = sessionManager.getSession(callId);
+    if (!s) return;
+    s.chatLog.push({
+      role,
+      text: trimmed,
+      timestamp: new Date().toISOString(),
+    });
+  }
 
   function sendDemoEvent(payload: Record<string, unknown>): void {
     if (exotelMode || ws.readyState !== WebSocket.OPEN) return;
     ws.send(JSON.stringify(payload));
   }
 
+  function clearPlaybackStateTimer() {
+    if (playbackStateTimer) {
+      clearTimeout(playbackStateTimer);
+      playbackStateTimer = null;
+    }
+  }
+
   function setSessionState(state: SessionStatus, extra?: Partial<SessionState>): void {
+    // Keep visual 'speaking' / 'greeting' state active while TTS audio is still playing
+    // on the caller's speaker, unless explicitly ended by barge-in or playback timer.
+    if (state === 'listening' && playbackStateTimer !== null && extra?.isSpeaking !== false) {
+      return;
+    }
     sessionManager.updateSession(callId, { state, ...extra });
     sendDemoEvent({ type: 'state', state });
+  }
+
+  function clearAbsoluteSilenceTimer() {
+    if (absoluteSilenceTimer) {
+      clearTimeout(absoluteSilenceTimer);
+      absoluteSilenceTimer = null;
+    }
   }
 
   function resetSilenceTimers() {
@@ -205,27 +288,35 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
       clearTimeout(endOfSpeechTimer);
       endOfSpeechTimer = null;
     }
-    if (absoluteSilenceTimer) {
-      clearTimeout(absoluteSilenceTimer);
-      absoluteSilenceTimer = null;
-    }
+    clearAbsoluteSilenceTimer();
+    clearPlaybackStateTimer();
   }
 
-  function startAbsoluteSilenceTimer() {
-    if (absoluteSilenceTimer) return;
+  function startAbsoluteSilenceTimer(delayMs: number = ABSOLUTE_SILENCE_MS) {
+    clearAbsoluteSilenceTimer();
+    const s = sessionManager.getSession(callId);
+    if (!s || s.state === 'ended' || s.state === 'thinking' || s.state === 'speaking' || processingUtterance) {
+      return;
+    }
     absoluteSilenceTimer = setTimeout(async () => {
-      const s = sessionManager.getSession(callId);
-      if (!s || s.state === 'ended') return;
-
-      if (s.silencePromptCount >= 2) {
-        await speakAndMaybeEnd(GOODBYE, true);
+      absoluteSilenceTimer = null;
+      const cur = sessionManager.getSession(callId);
+      if (!cur || cur.state !== 'listening' || processingUtterance || hasSpeech || Date.now() < playbackEndsAt) {
         return;
       }
-      sessionManager.updateSession(callId, { silencePromptCount: s.silencePromptCount + 1 });
-      await speak(SILENCE_PROMPT);
-      absoluteSilenceTimer = null;
-      startAbsoluteSilenceTimer();
-    }, ABSOLUTE_SILENCE_MS);
+
+      if (cur.silencePromptCount >= 2) {
+        if (exotelMode) {
+          await speakAndMaybeEnd(GOODBYE, true);
+        }
+        // Browser Demo / WebRTC sessions stay connected indefinitely until
+        // the user disconnects or the server restarts.
+        return;
+      }
+      sessionManager.updateSession(callId, { silencePromptCount: cur.silencePromptCount + 1 });
+      const prompt = cur.language === 'en' ? SILENCE_PROMPT_EN : SILENCE_PROMPT_HI;
+      await speak(prompt);
+    }, Math.max(1000, delayMs));
   }
 
   function sendPcm(pcm: Buffer) {
@@ -322,25 +413,27 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
       );
     }
     try {
-      sessionManager.updateSession(callId, { state: 'greeting' });
-      await speak(GREETING);
+      await speak(GREETING, 'greeting');
       sendExotelMark(GREETING_MARK_NAME);
       setSessionState('listening');
-      startAbsoluteSilenceTimer();
     } catch (err) {
       log.error({ msg: 'Greeting failed', err });
     }
   }
 
-  async function speak(text: string): Promise<void> {
+  async function speak(text: string, visualState: 'speaking' | 'greeting' = 'speaking'): Promise<void> {
     const s = sessionManager.getSession(callId);
     if (!s || s.state === 'ended') return;
 
-    setSessionState('speaking', { isSpeaking: true });
+    clearAbsoluteSilenceTimer();
+    clearPlaybackStateTimer();
+    setSessionState(visualState, { isSpeaking: true });
     bargeIn = false;
+    recordChatTurn('assistant', text);
     sendDemoEvent({ type: 'transcript', speaker: 'assistant', text, isFinal: true });
 
     const sentences = splitIntoSentences(text);
+    let totalPcmBytes = 0;
     try {
       await synthesizeStream(
         sentences,
@@ -348,6 +441,7 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
         resolveTtsLanguageCode(s.language),
         (pcm: Buffer) => {
           if (bargeIn) return; // abort on barge-in
+          totalPcmBytes += pcm.length;
           sendPcm(pcm);
         },
         callId
@@ -362,16 +456,33 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
       });
     }
 
-    if (!bargeIn) {
+    const playbackDurationMs = bargeIn ? 0 : Math.ceil((totalPcmBytes / 16000) * 1000);
+    playbackEndsAt = Date.now() + playbackDurationMs;
+
+    if (bargeIn || playbackDurationMs === 0) {
       setSessionState('listening', { isSpeaking: false });
+      startAbsoluteSilenceTimer(ABSOLUTE_SILENCE_MS);
     } else {
-      sessionManager.updateSession(callId, { isSpeaking: false });
+      // Keep the visual 'speaking'/'greeting' badge and animation active while
+      // the audio plays in the caller's browser, then switch to 'listening'.
+      playbackStateTimer = setTimeout(() => {
+        playbackStateTimer = null;
+        const cur = sessionManager.getSession(callId);
+        if (!cur || cur.state === 'ended' || cur.state === 'thinking') return;
+        setSessionState('listening', { isSpeaking: false });
+        startAbsoluteSilenceTimer(ABSOLUTE_SILENCE_MS);
+      }, playbackDurationMs);
     }
   }
 
   async function speakAndMaybeEnd(text: string, end = false): Promise<void> {
     await speak(text);
     if (end) {
+      clearAbsoluteSilenceTimer();
+      const waitMs = Math.max(0, Math.min(playbackEndsAt - Date.now() + 250, 4500));
+      if (waitMs > 0) {
+        await new Promise((r) => setTimeout(r, waitMs));
+      }
       setSessionState('ended');
       sendDemoEvent({ type: 'end' });
       ws.close();
@@ -430,11 +541,12 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
   }
 
   async function saveCallToDb(): Promise<void> {
+    if (callSaved) return;
     const s = sessionManager.getSession(callId);
     if (!s) return;
+    callSaved = true;
 
-    const lastModelTurn = [...s.history].reverse().find(t => t.role === 'model');
-    const summary = lastModelTurn?.text?.substring(0, 200) ?? '';
+    const summary = buildCallSummary(s.chatLog);
     const durationSeconds = Math.round((Date.now() - s.startedAt.getTime()) / 1000);
     const cost = estimateCost(callUsage);
 
@@ -446,13 +558,8 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
         summary,
         language: s.language,
         safety_flag: s.safetyFlag ?? null,
-        turn_count: s.history.filter(t => t.role === 'user').length,
-        // Phase 5 privacy: full transcript_turns are no longer
-        // stored — the dashboard only ever shows the summary, and
-        // a transcript is sensitive data kept unnecessarily. Old
-        // rows keep their transcripts until the retention job
-        // clears them (see observability/retention.ts).
-        transcript_turns: [],
+        turn_count: s.chatLog.filter(t => t.role === 'user').length,
+        transcript_turns: s.chatLog,
         phone_masked: s.phoneMasked,
         stt_seconds: Math.round(callUsage.sttSeconds * 100) / 100,
         tts_chars: callUsage.ttsChars,
@@ -463,7 +570,7 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
       if (error) {
         log.error({ msg: 'Failed to save call to DB', err: error });
       } else {
-        log.info({ msg: 'Call saved to DB', durationSeconds, costInr: cost.totalInr });
+        log.info({ msg: 'Call saved to DB', durationSeconds, turns: s.chatLog.length });
       }
     } catch (err) {
       log.error({ msg: 'Failed to save call to DB', err });
@@ -514,8 +621,13 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
   }
 
   async function processUtterance(utterancePcm: Buffer): Promise<void> {
-    if (processingUtterance) return;
+    if (processingUtterance) {
+      queuedUtterance = utterancePcm;
+      return;
+    }
     processingUtterance = true;
+    clearAbsoluteSilenceTimer();
+    clearPlaybackStateTimer();
 
     const s = sessionManager.getSession(callId);
     if (!s || s.state === 'ended') {
@@ -534,14 +646,14 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
         return;
       }
 
-      // 2. Transcribe — pass the caller's known language as a hint so
-      // STT does not have to re-detect it every turn.
+      // 2. Transcribe — only pass language hint once confirmed so Turn 1
+      // does not force an English caller into Hindi STT.
       let sttResult;
       try {
         sttResult = await transcribeAudio(
           utterancePcm,
           callId,
-          s.language as SessionLanguage
+          s.languageConfirmed ? (s.language as SessionLanguage) : undefined
         );
         // Only successful transcriptions count towards STT cost.
         callUsage.sttSeconds += pcmBytesToSeconds(utterancePcm.length);
@@ -558,6 +670,7 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
 
       const transcript = sttResult.transcript.trim();
       if (transcript) {
+        recordChatTurn('user', transcript);
         sendDemoEvent({ type: 'transcript', speaker: 'user', text: transcript, isFinal: true });
       }
 
@@ -646,12 +759,12 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
         });
         log.info({ msg: 'Language answer unclear, keeping best guess', language: bestGuess.language });
       } else if (
-        isLanguageUncertain(sttResult.confidence, sttLanguage, transcriptLanguage) &&
+        transcriptLanguage === 'unknown' &&
+        sttResult.confidence < 0.75 &&
         !langSession.languageAsked &&
         !langSession.languageConfirmed
       ) {
-        // Uncertain language — ask once, politely, and remember the
-        // answer next turn. This turn's content is set aside.
+        // Only ask once when the transcript has no detectable language signal.
         sessionManager.updateSession(callId, { languageAsked: true });
         log.info({ msg: 'Language uncertain, asking caller once', sttLanguage, transcriptLanguage });
         await speak(LANGUAGE_ASK_PROMPT);
@@ -659,9 +772,15 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
         processingUtterance = false;
         return;
       } else {
+        // When transcript clearly indicates English while STT defaulted to hi-IN,
+        // trust transcriptLanguage so English queries are answered in English.
+        const effectiveSttLang: DetectedLanguage =
+          !langSession.languageConfirmed && transcriptLanguage === 'en' && sttLanguage === 'hi'
+            ? 'en'
+            : sttLanguage;
         const resolved = resolveCallLanguage(
           langSession.language as SessionLanguage,
-          sttLanguage,
+          effectiveSttLang,
           sttResult.confidence,
           transcriptLanguage
         );
@@ -798,6 +917,16 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
             remSession.phoneMasked,
             remSession.phoneRaw
           );
+          if (saved) {
+            sendDemoEvent({
+              type: 'reminder_saved',
+              reminder: {
+                task: pending.task,
+                timeIst: pending.timeIst,
+                repeat: pending.repeat,
+              },
+            });
+          }
           const message = saved
             ? remSession.language === 'en'
               ? REMINDER_SAVED_EN
@@ -805,7 +934,11 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
             : ERROR_MSG;
           const afterSave = sessionManager.getSession(callId)!;
           sessionManager.updateSession(callId, {
-            history: [...afterSave.history, { role: 'model' as const, text: message }].slice(-6),
+            history: [
+              ...afterSave.history,
+              { role: 'user' as const, text: transcript },
+              { role: 'model' as const, text: message },
+            ].slice(-6),
           });
           await speak(message);
           setSessionState('listening');
@@ -818,7 +951,11 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
             remSession.language === 'en' ? REMINDER_CANCELLED_EN : REMINDER_CANCELLED_HI;
           const afterReject = sessionManager.getSession(callId)!;
           sessionManager.updateSession(callId, {
-            history: [...afterReject.history, { role: 'model' as const, text: message }].slice(-6),
+            history: [
+              ...afterReject.history,
+              { role: 'user' as const, text: transcript },
+              { role: 'model' as const, text: message },
+            ].slice(-6),
           });
           await speak(message);
           setSessionState('listening');
@@ -937,14 +1074,10 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
       const history = [...updatedSession.history, { role: 'user' as const, text: transcript }];
       sessionManager.updateSession(callId, { history: history.slice(-6) });
 
-      // 9. Search schemes. Scheme answers come ONLY from the
-      // schemes table, never from model memory. When no scheme
-      // matches, try the curated everyday answers next (UPI,
-      // pension status, helplines, ...); only when neither has an
-      // answer does a scheme question take the don't-know path:
-      // say so plainly, offer human help, and let the caller's
-      // yes/no on the next turn drive the Phase 3 escalation
-      // (step 6b).
+      // 9. Search verified government schemes & everyday curated info.
+      // When a verified scheme matches, inject it as context for Gemini.
+      // When no curated topic matches, let Gemini answer the caller's
+      // query directly instead of refusing with a blanket don't-know.
       const schemeResult = await searchSchemes(transcript);
       let schemeContext = schemeResult.context;
       if (!schemeResult.found) {
@@ -954,21 +1087,11 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
           const message = answerInLanguage(everyday, everydaySession.language);
           log.info({ msg: 'Everyday answer from curated source', topic: everyday.id });
           sessionManager.updateSession(callId, {
-            history: [...everydaySession.history, { role: 'model' as const, text: message }].slice(-6),
-          });
-          await speak(message);
-          setSessionState('listening');
-          processingUtterance = false;
-          return;
-        }
-        if (isSchemeQuestion(transcript)) {
-          const dontKnowSession = sessionManager.getSession(callId)!;
-          const message = dontKnowMessage(dontKnowSession.language);
-          log.info({ msg: 'Scheme question with no match, taking don\'t-know path', transcript });
-          sessionManager.updateSession(callId, {
-            escalationOffered: true,
-            escalationReason: 'clarification',
-            history: [...dontKnowSession.history, { role: 'model' as const, text: message }].slice(-6),
+            history: [
+              ...everydaySession.history,
+              { role: 'user' as const, text: transcript },
+              { role: 'model' as const, text: message },
+            ].slice(-6),
           });
           await speak(message);
           setSessionState('listening');
@@ -978,21 +1101,25 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
         schemeContext = '';
       }
 
-      // 10. Build extra context (IST time for reminders)
-      let contextNote: string | undefined = schemeContext || undefined;
-      if (/remind|yaad|time|baj[ae]|kal|aaj/i.test(transcript)) {
-        const timeNote = `Current time: ${getIstTimeString()}`;
-        contextNote = contextNote ? `${timeNote}\n${contextNote}` : timeNote;
-      }
+      // 10. Build extra context (always pass current IST time so relative
+      // reminder times and follow-up turns resolve accurately)
+      const timeNote = `Current time: ${getIstTimeString()}`;
+      const contextNote = schemeContext ? `${timeNote}\n${schemeContext}` : timeNote;
 
-      // 11. LLM
+      // 11. LLM (reminder turns use function calling; general queries use Google Search grounding)
+      const lastModelMsg = [...updatedSession.history].reverse().find((t) => t.role === 'model')?.text ?? '';
+      const isReminderTurn =
+        isCreateReminderRequest(transcript) ||
+        /kis samay|what time|reminder/i.test(lastModelMsg);
+
       let llmResponse;
       try {
         llmResponse = await generateResponse(
           transcript,
           updatedSession.history,
           contextNote,
-          callId
+          callId,
+          { allowReminderTool: isReminderTurn, enableSearch: !isReminderTurn }
         );
         if (llmResponse.usage) addGeminiUsage(llmResponse.usage);
       } catch (err) {
@@ -1002,7 +1129,6 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
         });
         await speak(ERROR_MSG);
         setSessionState('listening');
-        processingUtterance = false;
         return;
       }
 
@@ -1010,13 +1136,14 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
       // here — it comes from STT on every good turn (step 5b), not
       // from the language of the model's reply.
       const finalSession = sessionManager.getSession(callId)!;
-      const updatedHistory = [
-        ...finalSession.history,
-        { role: 'model' as const, text: llmResponse.text },
-      ];
-      sessionManager.updateSession(callId, {
-        history: updatedHistory.slice(-6),
-      });
+      if (llmResponse.text.trim()) {
+        sessionManager.updateSession(callId, {
+          history: [
+            ...finalSession.history,
+            { role: 'model' as const, text: llmResponse.text },
+          ].slice(-6),
+        });
+      }
 
       // 13. Handle medicine disclaimer — append if needed
       let responseText = llmResponse.text;
@@ -1026,23 +1153,47 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
       }
 
       // 14. Handle reminder extraction — confirm first, save later.
-      // Nothing is written to the database here. The reminder is held
-      // as pending, read back to the caller, and saved only when the
-      // caller says yes on the next turn (step 7b). This is the
-      // confirm-before-action rule: an uncertain extraction must
-      // never create a reminder on its own.
-      if (llmResponse.reminderExtracted) {
-        const { task, timeIst, repeat } = llmResponse.reminderExtracted;
-        log.info({ msg: 'Reminder extracted, awaiting confirmation', task, timeIst, repeat });
+      // If Gemini responded with text only on an explicit reminder request,
+      // fall back to deterministic / secondary extraction so reminders never drop.
+      let extractedReminder: ReminderExtraction | null = llmResponse.reminderExtracted ?? null;
+      if (!extractedReminder && isCreateReminderRequest(transcript)) {
+        extractedReminder =
+          parseReminderFromText(transcript) ??
+          (await extractReminder(`${timeNote}\nUser: ${transcript}`, callId));
+      }
+
+      if (extractedReminder) {
+        const { task, timeIst, repeat } = extractedReminder;
+        let validTime = false;
+        try {
+          if (task && timeIst) {
+            istToUtc(timeIst);
+            validTime = true;
+          }
+        } catch {
+          validTime = false;
+        }
+
         const finalS = sessionManager.getSession(callId)!;
+        if (!validTime) {
+          const askTime =
+            finalS.language === 'en' ? REMINDER_ASK_TIME_EN : REMINDER_ASK_TIME_HI;
+          sessionManager.updateSession(callId, {
+            history: [...finalS.history, { role: 'model' as const, text: askTime }].slice(-6),
+          });
+          await speak(askTime);
+          setSessionState('listening');
+          return;
+        }
+
+        log.info({ msg: 'Reminder extracted, awaiting confirmation', task, timeIst, repeat });
         const confirmation = formatReminderConfirmation(task, timeIst, repeat, finalS.language);
         sessionManager.updateSession(callId, {
-          pendingReminder: llmResponse.reminderExtracted,
+          pendingReminder: extractedReminder,
           history: [...finalS.history, { role: 'model' as const, text: confirmation }].slice(-6),
         });
         await speak(confirmation);
         setSessionState('listening');
-        processingUtterance = false;
         return;
       }
 
@@ -1057,6 +1208,13 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
       setSessionState('listening');
     } finally {
       processingUtterance = false;
+      if (queuedUtterance) {
+        const nextUtterance = queuedUtterance;
+        queuedUtterance = null;
+        processUtterance(nextUtterance).catch((e) =>
+          log.error({ msg: 'queued utterance error', e })
+        );
+      }
     }
   }
 
@@ -1066,16 +1224,22 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
   // Exotel mode: the greeting waits for the `start` event, which
   // carries the caller's number and the stream_sid.
   if (!exotelMode) {
-    (async () => {
-      try {
-        setSessionState('greeting');
-        await speak(GREETING);
-        setSessionState('listening');
-        startAbsoluteSilenceTimer();
-      } catch (err) {
-        log.error({ msg: 'Greeting failed', err });
-      }
-    })().catch(err => log.error({ msg: 'Startup error', err }));
+    if (isReconnect) {
+      setSessionState('listening', { isSpeaking: false });
+      startAbsoluteSilenceTimer(ABSOLUTE_SILENCE_MS);
+    } else {
+      (async () => {
+        try {
+          const initialSpeech = reminderTask
+            ? `Namaste, aapki ${reminderTask} ka samay ho gaya hai. Kya aapko aur koi madad chahiye?`
+            : GREETING;
+          await speak(initialSpeech, 'greeting');
+          setSessionState('listening');
+        } catch (err) {
+          log.error({ msg: 'Greeting failed', err });
+        }
+      })().catch(err => log.error({ msg: 'Startup error', err }));
+    }
   }
 
   // ── Incoming audio (shared by demo binary PCM and Exotel media) ──
@@ -1085,31 +1249,30 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
     if (!s || s.state === 'ended') return;
 
     const rms = calculateRms(chunk);
+    const speakerActive = s.state === 'speaking' || s.state === 'greeting' || Date.now() < playbackEndsAt;
 
-    // Barge-in only on real speech, not on silence. Exotel streams
-    // continuously, so silence frames arrive while the bot is
-    // speaking — treating them as barge-in would abort every
-    // greeting immediately (found by the Phase 1 smoke test).
-    if (rms > SILENCE_THRESHOLD && s.state === 'speaking') {
+    // Barge-in only on strong speech above speaker bleed threshold.
+    if (rms > BARGE_IN_THRESHOLD && speakerActive) {
       bargeIn = true;
+      playbackEndsAt = 0;
+      clearPlaybackStateTimer();
       sendExotelClear();
       sendDemoEvent({ type: 'barge_in' });
       setSessionState('listening', { isSpeaking: false });
     }
 
     audioBuffer = Buffer.concat([audioBuffer, chunk]);
+    if (!hasSpeech && audioBuffer.length > PRE_ROLL_MAX_BYTES) {
+      audioBuffer = audioBuffer.subarray(audioBuffer.length - PRE_ROLL_MAX_BYTES);
+    }
 
-    if (rms > SILENCE_THRESHOLD) {
+    const activeThreshold = speakerActive && !hasSpeech ? BARGE_IN_THRESHOLD : SILENCE_THRESHOLD;
+
+    if (rms > activeThreshold) {
       // Active speech
       hasSpeech = true;
       speechBuffer = audioBuffer; // capture up to now
       resetSilenceTimers();
-
-      // Restart absolute silence timer (we have speech activity)
-      if (absoluteSilenceTimer) {
-        clearTimeout(absoluteSilenceTimer);
-        absoluteSilenceTimer = null;
-      }
       sessionManager.updateSession(callId, { silencePromptCount: 0 });
     } else {
       // Silence
@@ -1121,16 +1284,19 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
           audioBuffer = Buffer.alloc(0);
           speechBuffer = Buffer.alloc(0);
           hasSpeech = false;
-          startAbsoluteSilenceTimer();
           processUtterance(capturedBuffer).catch(err =>
             log.error({ msg: 'processUtterance async error', err })
           );
         }, END_OF_SPEECH_MS);
-      } else if (!hasSpeech) {
-        // Pure silence from start — ensure absolute silence timer running
-        if (!absoluteSilenceTimer) {
-          startAbsoluteSilenceTimer();
-        }
+      } else if (
+        !hasSpeech &&
+        !absoluteSilenceTimer &&
+        s.state === 'listening' &&
+        !processingUtterance &&
+        Date.now() >= playbackEndsAt
+      ) {
+        // Only start silence countdown when genuinely idle after audio playback finishes
+        startAbsoluteSilenceTimer();
       }
     }
   }

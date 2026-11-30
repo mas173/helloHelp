@@ -47,11 +47,12 @@ const CANCEL_WORDS = [
   'cancel', 'hatao', 'hatado', 'hata do', 'band karo', 'khatm karo',
   'reminder', 'reminders', 'yaad', 'yaadein', 'walla', 'wali', 'wala',
   'meri', 'mera', 'mere', 'please', 'kripya', 'ko', 'ka', 'ki', 'ke',
+  'कैंसल', 'हटाओ', 'हटा', 'दो', 'रद्द', 'करो', 'रिमाइंडर', 'याद', 'यादें', 'वाली', 'वाला', 'मेरा', 'मेरी',
 ];
 
 const PERIOD_WORDS: Array<{ words: string[]; pm: boolean }> = [
-  { words: ['raat', 'shaam', 'sham', 'dopahar'], pm: true },
-  { words: ['subah', 'savera'], pm: false },
+  { words: ['raat', 'shaam', 'sham', 'dopahar', 'रात', 'शाम', 'दोपहर'], pm: true },
+  { words: ['subah', 'savera', 'सुबह', 'सवेरा'], pm: false },
 ];
 
 /**
@@ -64,8 +65,8 @@ export function extractCancelTarget(transcript: string): CancelTarget {
   const lower = transcript.toLowerCase();
   let hour24: number | null = null;
 
-  // "8 baje", "8:30 baje", "raat 8 baje", "subah 9:30"
-  const timeMatch = lower.match(/(\d{1,2})(?::(\d{2}))?\s*(?:baje|baja)?/);
+  // "8 baje", "8:30 baje", "raat 8 baje", "subah 9:30", "रात 8 बजे"
+  const timeMatch = lower.match(/(\d{1,2})(?::(\d{2}))?\s*(?:baje|baja|बजे)?/);
   if (timeMatch) {
     let hour = parseInt(timeMatch[1], 10);
     if (hour >= 1 && hour <= 12) {
@@ -82,7 +83,7 @@ export function extractCancelTarget(transcript: string): CancelTarget {
     .filter(Boolean)
     .filter((w) => !CANCEL_WORDS.includes(w))
     .filter((w) => !/^\d+$/.test(w))
-    .filter((w) => w !== 'baje' && w !== 'baja')
+    .filter((w) => w !== 'baje' && w !== 'baja' && w !== 'बजे')
     .filter((w) => !PERIOD_WORDS.flatMap((p) => p.words).includes(w));
 
   return { hour24, taskWords: words };

@@ -9,12 +9,20 @@ export type SessionStatus = 'greeting' | 'listening' | 'thinking' | 'speaking' |
 /** Why human help was offered: 3 failed understandings, or an emergency. */
 export type EscalationReason = 'clarification' | 'emergency' | null;
 
+export interface ChatTurn {
+  role: 'user' | 'assistant';
+  text: string;
+  timestamp: string;
+}
+
 export interface SessionState {
   callId: string;
   phoneMasked: string;
   phoneRaw: string;
   state: SessionStatus;
   history: Turn[];
+  /** Complete conversation log persisted to calls.transcript_turns (7-day retention). */
+  chatLog: ChatTurn[];
   silenceTimer?: NodeJS.Timeout;
   retryCount: number;
   silencePromptCount: number;
@@ -43,9 +51,35 @@ export interface SessionState {
   safetyFlag?: string;
   currentTtsPcmChunks: Buffer[];
   isSpeaking: boolean;
+  /** Optional live browser reminder delivery hook for active Demo/WebRTC sessions. */
+  deliverReminder?: (task: string) => Promise<boolean>;
 }
 
 // ─── SessionManager ───────────────────────────────────────────────────────────
+
+/**
+ * Normalizes a caller identifier for matching across Demo (+91...), WebRTC (10-digit or peerId),
+ * and stored reminders. For 10+ digit phone numbers, returns the last 10 digits.
+ */
+export function normalizeCallerKey(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === 'unknown') return '';
+  const digits = trimmed.replace(/\D/g, '');
+  if (digits.length >= 10 && /^[\d+\s()-]+$/.test(trimmed)) {
+    return digits.slice(-10);
+  }
+  return trimmed.toLowerCase();
+}
+
+function formatCallerIdentifier(phoneRaw: string): string {
+  const trimmed = phoneRaw.trim();
+  if (!trimmed || trimmed === 'unknown') return 'Unknown';
+  const digits = trimmed.replace(/\D/g, '');
+  if (digits.length >= 6) {
+    return maskPhone(trimmed);
+  }
+  return trimmed;
+}
 
 class SessionManager {
   private sessions = new Map<string, SessionState>();
@@ -53,10 +87,11 @@ class SessionManager {
   createSession(callId: string, phoneRaw: string): SessionState {
     const session: SessionState = {
       callId,
-      phoneMasked: maskPhone(phoneRaw),
+      phoneMasked: formatCallerIdentifier(phoneRaw),
       phoneRaw,
       state: 'greeting',
       history: [],
+      chatLog: [],
       retryCount: 0,
       silencePromptCount: 0,
       language: 'hi',
@@ -94,6 +129,21 @@ class SessionManager {
 
   getAllActive(): SessionState[] {
     return Array.from(this.sessions.values());
+  }
+
+  findActiveByCaller(phoneMasked: string, phoneRaw: string): SessionState | undefined {
+    const targetKey = normalizeCallerKey(phoneRaw);
+    for (const session of this.sessions.values()) {
+      if (session.state === 'ended') continue;
+      if (
+        (phoneRaw && session.phoneRaw === phoneRaw) ||
+        (phoneMasked && session.phoneMasked === phoneMasked) ||
+        (targetKey && normalizeCallerKey(session.phoneRaw) === targetKey)
+      ) {
+        return session;
+      }
+    }
+    return undefined;
   }
 }
 

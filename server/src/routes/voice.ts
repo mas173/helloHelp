@@ -15,7 +15,7 @@
 // All routes here sit behind the /api API-key middleware (index.ts).
 
 import { Router, Request, Response } from 'express';
-import { config } from '../config';
+import { config, maskPhone } from '../config';
 import logger from '../logger';
 import { sessionManager } from '../ws/sessionManager';
 import { transcribeAudio } from '../pipeline/stt';
@@ -24,6 +24,8 @@ import { generateResponse, type Turn } from '../pipeline/llm';
 import { checkSafety } from '../pipeline/safety';
 import { detectLanguageFromTranscript } from '../pipeline/language';
 import { decodeBase64Pcm } from '../ws/exotelProtocol';
+import { normalizeExotelPhone, placeExotelCall } from '../reminders/outbound';
+import { getOnlineRtcPeers } from '../ws/webrtcSignaling';
 
 const router = Router();
 const log = logger.child({ component: 'voice-api' });
@@ -101,6 +103,20 @@ export function validateVoiceTranscribe(body: unknown): Validation<{ audio: Buff
   return { ok: true, value: { audio, ...(callId ? { callId } : {}), ...(languageHint ? { languageHint } : {}) } };
 }
 
+export function validateOutboundCall(body: unknown): Validation<{ to: string; customField?: string }> {
+  const b = asRecord(body);
+  if (!b) return { ok: false, error: 'Body must be a JSON object' };
+  const rawTo = asNonEmptyString(b.to);
+  if (!rawTo) return { ok: false, error: 'to phone number is required' };
+  const normalized = normalizeExotelPhone(rawTo);
+  const digits = normalized.replace(/\D/g, '');
+  if (digits.length < 10 || digits.length > 15) {
+    return { ok: false, error: 'to must be a valid phone number (10-15 digits)' };
+  }
+  const customField = asNonEmptyString(b.customField) ?? undefined;
+  return { ok: true, value: { to: normalized, customField } };
+}
+
 // ─── Routes ─────────────────────────────────────────────────────────────────
 
 // POST /api/call/incoming — record an expected call. Does not place
@@ -131,6 +147,38 @@ router.post('/call/events', (req: Request, res: Response) => {
   }
   log.info({ callId: result.value.callId, event: result.value.event }, 'Call event');
   res.json({ ok: true });
+});
+
+// GET /api/rtc/peers — online WebRTC peers available for browser-to-browser calls.
+router.get('/rtc/peers', (_req: Request, res: Response) => {
+  const peers = getOnlineRtcPeers();
+  res.json({ data: peers, count: peers.length });
+});
+
+// POST /api/call/outbound — place an outbound Exotel call to a mobile number.
+router.post('/call/outbound', async (req: Request, res: Response) => {
+  const result = validateOutboundCall(req.body);
+  if (!result.ok) {
+    res.status(400).json({ error: result.error });
+    return;
+  }
+  try {
+    const call = await placeExotelCall({
+      toPhone: result.value.to,
+      customField: result.value.customField ?? 'manual-test',
+      statusCallbackPath: '/exotel/outbound-callback',
+    });
+    res.status(202).json({
+      ok: true,
+      callSid: call.callSid,
+      status: call.status,
+      toMasked: maskPhone(result.value.to),
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Outbound call failed';
+    log.error({ err, toMasked: maskPhone(result.value.to) }, 'Manual outbound call failed');
+    res.status(502).json({ error: 'Outbound call failed', message });
+  }
 });
 
 // GET /api/voice/session — active sessions (masked, no transcripts).
