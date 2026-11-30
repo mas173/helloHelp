@@ -209,8 +209,28 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
 
   if (!exotelMode) {
     const session = sessionManager.createSession(callId, phoneRaw);
+    if (isReconnect) {
+      const restored = sessionManager.consumeReconnectState(phoneRaw);
+      if (restored) {
+        sessionManager.updateSession(callId, restored);
+      }
+    }
     log = createCallLogger(callId, session.phoneMasked);
     session.deliverReminder = async (task: string): Promise<boolean> => {
+      // Wait for any in-flight utterance processing or TTS playback to finish
+      // so the reminder never interleaves over an active AI response.
+      const waitDeadline = Date.now() + 10_000;
+      while (Date.now() < waitDeadline) {
+        const s = sessionManager.getSession(callId);
+        if (!s || s.state === 'ended' || ws.readyState !== WebSocket.OPEN) {
+          return false;
+        }
+        if (!processingUtterance && !s.isSpeaking && Date.now() >= playbackEndsAt) {
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 250));
+      }
+
       const current = sessionManager.getSession(callId);
       if (!current || current.state === 'ended' || ws.readyState !== WebSocket.OPEN) {
         return false;
@@ -1383,6 +1403,9 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
     // DB save is fire-and-forget, so a slow service never delays
     // cleanup.
     sendSessionEndBestEffort();
+    if (!exotelMode) {
+      sessionManager.archiveForReconnect(callId);
+    }
     saveCallToDb().catch((err) => log.error({ msg: 'Failed to save call to DB', err }));
     sessionManager.deleteSession(callId);
   });
@@ -1392,6 +1415,9 @@ export function handleVoiceConnection(ws: WebSocket, req: IncomingMessage): void
     resetSilenceTimers();
     if (absoluteSilenceTimer) clearTimeout(absoluteSilenceTimer);
     sendSessionEndBestEffort();
+    if (!exotelMode) {
+      sessionManager.archiveForReconnect(callId);
+    }
     saveCallToDb().catch((e) => log.error({ msg: 'Failed to save call to DB', err: e }));
     sessionManager.deleteSession(callId);
   });

@@ -703,6 +703,8 @@ export function useRtcCall() {
     setError(null)
     try {
       if (incomingCall.isAi || incomingCall.from === AI_AGENT_PEER_ID) {
+        setCallState('calling')
+        setIncomingCall(null)
         const stream = await getMicStream()
         localStreamRef.current = stream
         remotePeerRef.current = AI_AGENT_PEER_ID
@@ -712,7 +714,6 @@ export function useRtcCall() {
           to: AI_AGENT_PEER_ID,
           ...(incomingCall.reminderId ? { reminderId: incomingCall.reminderId } : {}),
         })
-        setIncomingCall(null)
         return
       }
       if (!incomingCall.sdp) {
