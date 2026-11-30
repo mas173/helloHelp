@@ -46,8 +46,27 @@ async function markReminderDelivered(reminder: Reminder): Promise<void> {
 export function startReminderScheduler(): void {
   schedulerLog.info('Reminder scheduler started');
 
+  // Recover any reminders left in 'calling' from a previous server run.
+  void supabase
+    .from('reminders')
+    .update({ status: 'pending' })
+    .eq('status', 'calling')
+    .then(({ error }) => {
+      if (error) {
+        schedulerLog.warn({ err: error }, 'Failed to recover stale calling reminders on startup');
+      }
+    });
+
   cron.schedule('* * * * *', async () => {
     try {
+      // Unstick any reminder left in 'calling' for > 3 minutes (e.g. missed Exotel callback).
+      const staleCutoff = new Date(Date.now() - 3 * 60 * 1000).toISOString();
+      await supabase
+        .from('reminders')
+        .update({ status: 'pending' })
+        .eq('status', 'calling')
+        .lt('last_attempted_at', staleCutoff);
+
       // Fetch pending reminders due now (within the next 30 seconds), with < 3 attempts
       const { data: dueReminders, error } = await supabase
         .from('reminders')

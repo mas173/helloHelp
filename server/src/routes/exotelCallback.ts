@@ -33,6 +33,24 @@ export function extractReminderIdFromCallback(
  * POST /exotel/outbound-callback
  * Exotel sends call status updates here.
  */
+export function expandPhoneVariants(phones: string[]): string[] {
+  const variants = new Set<string>();
+  for (const raw of phones) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    variants.add(trimmed);
+    const digits = trimmed.replace(/\D/g, '');
+    if (digits.length >= 10) {
+      const tail10 = digits.slice(-10);
+      variants.add(tail10);
+      variants.add(`0${tail10}`);
+      variants.add(`+91${tail10}`);
+      variants.add(`91${tail10}`);
+    }
+  }
+  return Array.from(variants);
+}
+
 router.post('/outbound-callback', async (req: Request, res: Response): Promise<void> => {
   // Always return 200 immediately so Exotel doesn't retry
   res.status(200).json({ ok: true });
@@ -90,10 +108,11 @@ router.post('/outbound-callback', async (req: Request, res: Response): Promise<v
         callbackLog.warn({ body: req.body }, 'Missing To/From and reminderId in callback — ignoring');
         return;
       }
+      const phoneVariants = expandPhoneVariants(phones);
       const { data } = await supabase
         .from('reminders')
         .select('id, status, attempts, repeat, remind_at_utc')
-        .in('phone_raw', phones)
+        .in('phone_raw', phoneVariants)
         .in('status', ['calling', 'pending'])
         .order('remind_at_utc', { ascending: false })
         .limit(1)

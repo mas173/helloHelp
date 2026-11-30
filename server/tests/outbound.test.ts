@@ -6,7 +6,7 @@ import {
   normalizeExotelPhone,
 } from '../src/reminders/outbound';
 import { advanceReminderTime } from '../src/reminders/scheduler';
-import { extractReminderIdFromCallback } from '../src/routes/exotelCallback';
+import { extractReminderIdFromCallback, expandPhoneVariants } from '../src/routes/exotelCallback';
 
 describe('normalizeExotelPhone', () => {
   it('strips spaces and dashes while preserving + and digits', () => {
@@ -88,5 +88,15 @@ describe('extractReminderIdFromCallback', () => {
     expect(extractReminderIdFromCallback(undefined, 'reminder:rem-2')).toBe('rem-2');
     expect(extractReminderIdFromCallback(undefined, 'escalation:con-1')).toBeNull();
     expect(extractReminderIdFromCallback(undefined, undefined)).toBeNull();
+  });
+});
+
+describe('expandPhoneVariants', () => {
+  it('expands Indian phone numbers into 10-digit, 0-prefixed, 91-prefixed, and +91-prefixed forms', () => {
+    const variants = expandPhoneVariants(['09876543210']);
+    expect(variants).toContain('09876543210');
+    expect(variants).toContain('9876543210');
+    expect(variants).toContain('+919876543210');
+    expect(variants).toContain('919876543210');
   });
 });

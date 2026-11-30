@@ -7,6 +7,7 @@ const RtcCallContext = createContext<RtcCallContextValue | null>(null)
 
 export const RtcCallProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const rtc = useRtcCall()
+  const { connect, registeredId, callState, startCall } = rtc
   const autoConnectedRef = useRef(false)
   const autoAiResumedRef = useRef(false)
 
@@ -17,19 +18,19 @@ export const RtcCallProvider: React.FC<{ children: React.ReactNode }> = ({ child
       const savedId = (sessionStorage.getItem('hellohelp_rtc_id') || '+919876543210').trim()
       if (savedId) {
         autoConnectedRef.current = true
-        rtc.connect(savedId)
+        connect(savedId)
       }
     }
-  }, [rtc])
+  }, [connect])
 
   // Auto-resume AI call on page refresh if user was in an active AI call
   useEffect(() => {
-    if (!rtc.registeredId || autoAiResumedRef.current) return
-    if (sessionStorage.getItem('hellohelp_rtc_ai_call') === 'true' && rtc.callState === 'idle') {
+    if (!registeredId || autoAiResumedRef.current) return
+    if (sessionStorage.getItem('hellohelp_rtc_ai_call') === 'true' && callState === 'idle') {
       autoAiResumedRef.current = true
-      rtc.startCall('hellohelp-ai', rtc.registeredId, true)
+      startCall('hellohelp-ai', registeredId, true)
     }
-  }, [rtc])
+  }, [callState, registeredId, startCall])
 
   return <RtcCallContext.Provider value={rtc}>{children}</RtcCallContext.Provider>
 }

@@ -33,15 +33,19 @@ Speaking is the most natural interface. Everyone already knows how to make a pho
 2. **Ask Naturally:** The caller speaks freely in Hindi, Hinglish, or English — zero keypad menus.
 3. **Clear, Patient Reply:** HelloHelp listens patiently, asks to repeat if audio is unclear, and responds in **2–4 short, everyday sentences**.
 4. **Set Voice Reminders:** Say what and when (e.g., *"Raat 8 baje dawai yaad dilana"*). HelloHelp reads it back to confirm (`Haan ya na?`).
-5. **Automatic Reminder Calls:** At the scheduled time (IST → stored in UTC), HelloHelp calls the user's phone automatically to remind them, retrying if unanswered.
+5. **Automatic Reminder Delivery & Snooze:** At the scheduled time (IST → stored in UTC):
+   - If the user is in an **active voice call**, the AI speaks the reminder live.
+   - If the user is **online on WebRTC** (even after ending a call), `hellohelp-ai` rings them with an audible ringtone and an **Incoming Call** banner below the navbar on any screen; missed or rejected calls snooze in exact **2-minute** increments (up to 3 attempts).
+   - Otherwise, a **Reminder Alarm pop-up** with sound appears via SSE (and Exotel places an outbound PSTN call when configured). Every alarm and AI call is stored chronologically in the **🔔 Notification Bell** in the navbar.
 
 ### What HelloHelp Offers
-- **Everyday Practical Answers:** Daily-life guidance, weather, trains, farming, and common civic/banking questions in simple words.
+- **Everyday Practical Answers (Google Search Grounded):** Direct spoken answers for weather, trains, farming, civic services, and daily-life questions — never deflecting callers to websites or apps.
 - **Education & Scholarships:** School/college questions, exams, scholarships, and skill learning guidance.
 - **Health & Medication Guidance:** General information on common medicines, uses, and precautions — always paired with advice to confirm dosage with a doctor or pharmacist.
 - **Government Schemes & Pensions:** Verified scheme eligibility, required documents, application steps, and official helplines (e.g., IGNOAPS Old Age Pension, Ayushman Bharat PM-JAY, Elder Line `14567`, SCSS, APY, RVY, NALSA).
 - **Banking, UPI & Scam Protection:** Plain-language explanations of bank SMSs, UPI steps, and immediate fraud warnings on fake KYC links or OTP/PIN requests.
 - **Safety First:** Immediate `112` emergency alert on medical crisis keywords, plus optional escalation to a consenting trusted family contact.
+- **Caregiver Dashboard (`/admin`):** View call summaries and full conversation transcripts, **Edit** reminder tasks/scheduled IST times/repeat schedules, **Delete** call/chat logs or reminders, and manage trusted contacts.
 
 ---
 
@@ -83,6 +87,8 @@ flowchart LR
     J -->|8kHz Audio| E
 
     K["Reminder Scheduler\n(node-cron)"] -->|Outbound Call| B
+    K -->|Live Ring /ws/rtc| E
+    K -->|SSE Alarm /api/reminders/stream| D
     K --> I
     L["Caregiver Dashboard (/admin)"] -->|REST /api/*| I
 ```
@@ -170,7 +176,8 @@ Open:
 | `/bots/hellohelp/:token` | HTTP GET | None | Exotel Voicebot endpoint returning `wss://` stream URL |
 | `/exotel/outbound-callback` | HTTP POST | Exotel | Updates reminder call status (`completed`, retries, recurring schedule) |
 | `/exotel/reminder-flow/:reminderId` | HTTP GET | None | ExoML playback for outbound reminder calls |
-| `/api/calls`, `/api/reminders`, `/api/contacts` | REST | `x-api-key` | Caregiver dashboard data & contact management |
+| `/api/calls`, `/api/reminders`, `/api/contacts` | REST | `x-api-key` | Caregiver dashboard data, edit (`PATCH /api/reminders/:id`), and delete (`DELETE /api/calls/:id`, `/api/reminders/:id`) |
+| `/api/reminders/stream` | SSE | None | Real-time browser alarm stream for due reminders when not in an active voice call |
 | `/health` | HTTP GET | None | Server uptime and provider configuration status |
 
 ---
@@ -181,7 +188,7 @@ Open:
 npm test --prefix server
 ```
 
-Runs the Vitest suite (`17` test files, `195` tests) covering safety checks, language detection, scheme normalization, Gemini chat history sanitization, intent parsing, reminder IST→UTC conversion & retry scheduling, Exotel protocol/transfer parsing, WebRTC signaling & AI peer auto-accept, cost calculation, and data retention cutoffs.
+Runs the Vitest suite (`17` test files, `207` tests) covering safety checks, language detection, scheme normalization, Gemini chat history sanitization, intent parsing, reminder IST→UTC conversion & retry scheduling, Exotel protocol/transfer parsing, WebRTC signaling & AI peer/reminder routing, cost calculation, and data retention cutoffs.
 
 ---
 

@@ -81,8 +81,50 @@ function formatCallerIdentifier(phoneRaw: string): string {
   return trimmed;
 }
 
+const RECONNECT_TTL_MS = 15 * 60 * 1000;
+
+interface ArchivedReconnectState {
+  history: Turn[];
+  chatLog: ChatTurn[];
+  language: string;
+  languageConfirmed: boolean;
+  savedAt: number;
+}
+
 class SessionManager {
   private sessions = new Map<string, SessionState>();
+  private archived = new Map<string, ArchivedReconnectState>();
+
+  archiveForReconnect(callId: string): void {
+    const session = this.sessions.get(callId);
+    if (!session || session.history.length === 0) return;
+    const key = normalizeCallerKey(session.phoneRaw);
+    if (!key) return;
+    this.archived.set(key, {
+      history: [...session.history],
+      chatLog: [...session.chatLog],
+      language: session.language,
+      languageConfirmed: session.languageConfirmed,
+      savedAt: Date.now(),
+    });
+  }
+
+  consumeReconnectState(phoneRaw: string): Omit<ArchivedReconnectState, 'savedAt'> | undefined {
+    const key = normalizeCallerKey(phoneRaw);
+    if (!key) return undefined;
+    const entry = this.archived.get(key);
+    if (!entry) return undefined;
+    this.archived.delete(key);
+    if (Date.now() - entry.savedAt > RECONNECT_TTL_MS) {
+      return undefined;
+    }
+    return {
+      history: entry.history,
+      chatLog: entry.chatLog,
+      language: entry.language,
+      languageConfirmed: entry.languageConfirmed,
+    };
+  }
 
   createSession(callId: string, phoneRaw: string): SessionState {
     const session: SessionState = {
