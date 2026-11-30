@@ -42,6 +42,61 @@ router.get('/reminders', async (req: Request, res: Response) => {
   res.json({ data, count: data?.length ?? 0 });
 });
 
+// PATCH /api/reminders/:id — update task, scheduled time (UTC), or repeat
+router.patch('/reminders/:id', async (req: Request, res: Response) => {
+  const { id } = req.params;
+  const body = req.body as Record<string, unknown>;
+  const updates: Record<string, unknown> = {};
+
+  if (typeof body.task === 'string') {
+    const trimmed = body.task.trim();
+    if (!trimmed) {
+      res.status(400).json({ error: 'Invalid task', message: 'Task cannot be empty' });
+      return;
+    }
+    updates.task = trimmed;
+  }
+
+  if (typeof body.remind_at_utc === 'string') {
+    const parsed = new Date(body.remind_at_utc);
+    if (Number.isNaN(parsed.getTime())) {
+      res.status(400).json({ error: 'Invalid time', message: 'remind_at_utc must be a valid ISO timestamp' });
+      return;
+    }
+    updates.remind_at_utc = parsed.toISOString();
+    updates.status = 'pending';
+    updates.attempts = 0;
+  }
+
+  if (typeof body.repeat === 'string') {
+    if (!['none', 'daily', 'weekly'].includes(body.repeat)) {
+      res.status(400).json({ error: 'Invalid repeat', message: 'repeat must be none, daily, or weekly' });
+      return;
+    }
+    updates.repeat = body.repeat;
+  }
+
+  if (Object.keys(updates).length === 0) {
+    res.status(400).json({ error: 'No fields to update' });
+    return;
+  }
+
+  const { data, error } = await supabase
+    .from('reminders')
+    .update(updates)
+    .eq('id', id)
+    .select('id, user_id, phone_masked, task, remind_at_utc, repeat, status, attempts, last_attempted_at, created_at')
+    .single();
+
+  if (error) {
+    logger.error({ err: error, reminderId: id }, 'Failed to update reminder');
+    res.status(500).json({ error: 'Database error', message: error.message });
+    return;
+  }
+
+  res.json({ data, updated: true });
+});
+
 // DELETE /api/reminders/:id — remove a reminder
 router.delete('/reminders/:id', async (req: Request, res: Response) => {
   const { id } = req.params;

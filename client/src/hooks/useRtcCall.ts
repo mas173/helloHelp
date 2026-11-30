@@ -454,7 +454,8 @@ export function useRtcCall() {
       setError(null)
       cleanupPeerConnection()
       if (wsRef.current) {
-        wsRef.current.close()
+        wsRef.current.onclose = null
+        wsRef.current.close(1000, 'Reconnecting')
         wsRef.current = null
       }
 
@@ -561,6 +562,7 @@ export function useRtcCall() {
         if (wsRef.current === ws) {
           wsRef.current = null
         }
+        registeredIdRef.current = null
         setRegisteredId(null)
         setOnlinePeers([])
         cleanupPeerConnection()
@@ -576,9 +578,14 @@ export function useRtcCall() {
   const teardown = useCallback(() => {
     cleanupPeerConnection()
     if (wsRef.current) {
-      wsRef.current.close()
+      const sock = wsRef.current
       wsRef.current = null
+      sock.onclose = null
+      if (sock.readyState === WebSocket.OPEN || sock.readyState === WebSocket.CONNECTING) {
+        sock.close(1000, 'User went offline')
+      }
     }
+    registeredIdRef.current = null
     setRegisteredId(null)
     setOnlinePeers([])
   }, [cleanupPeerConnection])

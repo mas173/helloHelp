@@ -196,11 +196,20 @@ export const WebRtcCall: React.FC = () => {
             </div>
             <div style={{ display: 'flex', alignItems: 'flex-end', gap: 'var(--space-2)' }}>
               {!registeredId ? (
-                <button type="submit" className="hh-btn hh-btn-primary">
+                <button key="go-online" type="submit" className="hh-btn hh-btn-primary">
                   Go Online
                 </button>
               ) : (
-                <button type="button" className="hh-btn hh-btn-secondary" onClick={disconnect}>
+                <button
+                  key="go-offline"
+                  type="button"
+                  className="hh-btn hh-btn-secondary"
+                  onClick={(e) => {
+                    e.preventDefault()
+                    e.stopPropagation()
+                    disconnect()
+                  }}
+                >
                   Go Offline
                 </button>
               )}

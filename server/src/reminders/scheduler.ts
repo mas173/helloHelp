@@ -192,7 +192,16 @@ export async function handleReminderRetry(reminderId: string): Promise<void> {
   const reminder = data as Reminder;
 
   if (reminder.attempts < 3) {
-    const retryAt = new Date(Date.now() + 2 * 60 * 1000).toISOString();
+    // Advance from the reminder's scheduled time in exact 2-minute steps so
+    // ring timeout (35s) does not drift the snoozed time to an odd minute.
+    const stepMs = 2 * 60 * 1000;
+    const nowMs = Date.now();
+    let nextMs = new Date(reminder.remind_at_utc).getTime();
+    if (!Number.isFinite(nextMs)) nextMs = nowMs;
+    while (nextMs <= nowMs) {
+      nextMs += stepMs;
+    }
+    const retryAt = new Date(nextMs).toISOString();
     await supabase
       .from('reminders')
       .update({ status: 'pending', remind_at_utc: retryAt })

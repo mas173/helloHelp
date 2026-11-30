@@ -45,6 +45,23 @@ interface ContactLog {
 type Tab = 'calls' | 'reminders' | 'contacts'
 
 const STORAGE_KEY = 'hellohelp_api_key'
+const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000
+
+function utcToIstDatetimeLocal(utcIso: string): string {
+  const d = new Date(utcIso)
+  if (Number.isNaN(d.getTime())) return ''
+  const ist = new Date(d.getTime() + IST_OFFSET_MS)
+  return ist.toISOString().slice(0, 16)
+}
+
+function istDatetimeLocalToUtc(istLocal: string): string {
+  const [datePart, timePart] = istLocal.split('T')
+  if (!datePart || !timePart) throw new Error('Invalid date/time')
+  const [y, m, d] = datePart.split('-').map(Number)
+  const [hh, mm] = timePart.split(':').map(Number)
+  const utcMs = Date.UTC(y, m - 1, d, hh, mm) - IST_OFFSET_MS
+  return new Date(utcMs).toISOString()
+}
 
 export const Admin: React.FC = () => {
   const [apiKey, setApiKey] = useState<string>(() => sessionStorage.getItem(STORAGE_KEY) || '')
@@ -60,6 +77,12 @@ export const Admin: React.FC = () => {
   const [reminderStatusFilter, setReminderStatusFilter] = useState<string>('')
   const [searchQuery, setSearchQuery] = useState<string>('')
   const [selectedCall, setSelectedCall] = useState<CallLog | null>(null)
+  const [editingReminder, setEditingReminder] = useState<{
+    id: string
+    task: string
+    timeLocal: string
+    repeat: string
+  } | null>(null)
 
   const [loading, setLoading] = useState(false)
   const [lastUpdated, setLastUpdated] = useState<Date | null>(null)
@@ -324,6 +347,52 @@ export const Admin: React.FC = () => {
     }
     setReminders((prev) => prev.filter((r) => r.id !== id))
     setNotice(`Reminder "${task}" deleted.`)
+  }
+
+  const openEditReminder = (r: ReminderLog) => {
+    setEditingReminder({
+      id: r.id,
+      task: r.task,
+      timeLocal: utcToIstDatetimeLocal(r.remind_at_utc),
+      repeat: r.repeat || 'none',
+    })
+  }
+
+  const saveReminderEdit = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!editingReminder) return
+    const trimmedTask = editingReminder.task.trim()
+    if (!trimmedTask) {
+      setError('Reminder task cannot be empty.')
+      return
+    }
+    let remindAtUtc: string
+    try {
+      remindAtUtc = istDatetimeLocalToUtc(editingReminder.timeLocal)
+    } catch {
+      setError('Please enter a valid scheduled date and time (IST).')
+      return
+    }
+    setError(null)
+    const res = await fetch(`/api/reminders/${editingReminder.id}`, {
+      method: 'PATCH',
+      headers: { ...headers(apiKey), 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        task: trimmedTask,
+        remind_at_utc: remindAtUtc,
+        repeat: editingReminder.repeat,
+      }),
+    })
+    if (!res.ok) {
+      setError(`Failed to update reminder (HTTP ${res.status})`)
+      return
+    }
+    const payload = (await res.json()) as { data?: ReminderLog }
+    if (payload.data) {
+      setReminders((prev) => prev.map((r) => (r.id === editingReminder.id ? payload.data! : r)))
+    }
+    setEditingReminder(null)
+    setNotice(`Reminder "${trimmedTask}" updated.`)
   }
 
   const toggleConsent = async (c: ContactLog) => {
@@ -704,15 +773,25 @@ export const Admin: React.FC = () => {
                         <td style={{ whiteSpace: 'nowrap', color: 'var(--color-text-muted)' }}>
                           {formatIST(r.created_at)}
                         </td>
-                        <td style={{ textAlign: 'right' }}>
-                          <button
-                            type="button"
-                            className="hh-btn hh-btn-danger"
-                            style={{ minHeight: 32, padding: '4px 10px' }}
-                            onClick={() => deleteReminder(r.id, r.task)}
-                          >
-                            Delete
-                          </button>
+                        <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
+                          <div style={{ display: 'inline-flex', gap: 'var(--space-2)' }}>
+                            <button
+                              type="button"
+                              className="hh-btn hh-btn-secondary"
+                              style={{ minHeight: 32, padding: '4px 10px' }}
+                              onClick={() => openEditReminder(r)}
+                            >
+                              Edit
+                            </button>
+                            <button
+                              type="button"
+                              className="hh-btn hh-btn-danger"
+                              style={{ minHeight: 32, padding: '4px 10px' }}
+                              onClick={() => deleteReminder(r.id, r.task)}
+                            >
+                              Delete
+                            </button>
+                          </div>
                         </td>
                       </tr>
                     ))
@@ -945,6 +1024,79 @@ export const Admin: React.FC = () => {
                 </div>
               )}
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* Edit Reminder Modal */}
+      {editingReminder && (
+        <div
+          className="hh-modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="edit-reminder-title"
+          onClick={() => setEditingReminder(null)}
+        >
+          <div className="hh-modal" onClick={(e) => e.stopPropagation()} style={{ maxWidth: 460 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 'var(--space-4)' }}>
+              <h2 id="edit-reminder-title" className="hh-section-title">Edit Reminder</h2>
+              <button
+                type="button"
+                className="hh-btn hh-btn-secondary"
+                style={{ minHeight: 34, padding: '4px 12px' }}
+                onClick={() => setEditingReminder(null)}
+              >
+                Close
+              </button>
+            </div>
+            <form onSubmit={saveReminderEdit} style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-4)' }}>
+              <div>
+                <label htmlFor="edit-reminder-task" className="hh-label">Task</label>
+                <input
+                  id="edit-reminder-task"
+                  className="hh-input"
+                  value={editingReminder.task}
+                  onChange={(e) => setEditingReminder({ ...editingReminder, task: e.target.value })}
+                  required
+                />
+              </div>
+              <div>
+                <label htmlFor="edit-reminder-time" className="hh-label">Scheduled Time (IST)</label>
+                <input
+                  id="edit-reminder-time"
+                  type="datetime-local"
+                  className="hh-input hh-mono"
+                  value={editingReminder.timeLocal}
+                  onChange={(e) => setEditingReminder({ ...editingReminder, timeLocal: e.target.value })}
+                  required
+                />
+              </div>
+              <div>
+                <label htmlFor="edit-reminder-repeat" className="hh-label">Repeat</label>
+                <select
+                  id="edit-reminder-repeat"
+                  className="hh-select"
+                  value={editingReminder.repeat}
+                  onChange={(e) => setEditingReminder({ ...editingReminder, repeat: e.target.value })}
+                >
+                  <option value="none">None (One-time)</option>
+                  <option value="daily">Daily</option>
+                  <option value="weekly">Weekly</option>
+                </select>
+              </div>
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 'var(--space-2)' }}>
+                <button
+                  type="button"
+                  className="hh-btn hh-btn-secondary"
+                  onClick={() => setEditingReminder(null)}
+                >
+                  Cancel
+                </button>
+                <button type="submit" className="hh-btn hh-btn-primary">
+                  Save Changes
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}
